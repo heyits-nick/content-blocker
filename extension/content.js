@@ -5,8 +5,10 @@
   const SELECTOR = adapter?.selector || 'p, li, blockquote, [data-testid="tweetText"], [data-ad-preview="message"], .md > div, div[dir="auto"]';
   const EXCLUDE = 'nav, header, footer, aside, form, input, textarea, select, button, pre, code, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="dialog"], [aria-hidden="true"], [hidden], [data-slop-shield]';
   const MAX = 10000;
+  const CONCURRENCY = 4;
   let config = {enabled: false, configured: false, threshold: .85, limit: 120, filterId: null, visionEnabled: false};
-  let epoch = 0, configRequest = 0, busy = false, lookupBusy = false, error = '', timer, observer, paused = false, checked = 0, evaluated = 0;
+  let epoch = 0, configRequest = 0, lookupBusy = false, error = '', timer, observer, paused = false, checked = 0, evaluated = 0;
+  const inFlight = new Set();
   const records = new Map(), scores = new Map(), probed = new Map(), pending = new Map();
   const lookupPending = new Map(), lookupQueue = new Set(), checkedTexts = new Map();
   const send = async m => { const r = await chrome.runtime.sendMessage(m); if (r?.error) throw new Error(r.error); return r; };
@@ -46,7 +48,8 @@
     const r = node.getBoundingClientRect();
     return Math.max(0, r.top - innerHeight, -r.bottom) + Math.max(0, r.left - innerWidth, -r.right);
   };
-  const status = () => ({enabled: config.enabled, configured: config.configured, busy, error, paused, checked,
+  const nearby = node => distance(node) <= innerHeight * 2;
+  const status = () => ({enabled: config.enabled, configured: config.configured, busy: inFlight.size > 0, error, paused, checked,
     evaluated, covered: [...records.values()].filter(r => r.host && r.node.isConnected).length,
     limit: evaluated >= config.limit});
   const markChecked = key => {
@@ -115,7 +118,7 @@
       if (adapter && node.parentElement?.closest(SELECTOR)) continue;
       if (!adapter && node.closest('[data-testid="tweetText"]') && !node.matches('[data-testid="tweetText"]')) continue;
       if (!adapter && node.querySelector(SELECTOR) && !node.matches('[data-testid="tweetText"]')) continue;
-      if (!eligible(node)) continue;
+      if (!nearby(node) || !eligible(node)) continue;
       const item = itemOf(node);
       if (!item) continue;
       const {text} = item;
@@ -165,29 +168,38 @@
       schedule();
     });
   }
-  async function detect() {
-    if (busy || !active() || error || document.hidden || evaluated >= config.limit) return;
-    const choices = [...pending].filter(([key, candidate]) => probed.has(key) && !lookupPending.has(key) && !scores.has(key) && valid(candidate.node, key));
+  function detect() {
+    if (!active() || error || document.hidden) return;
+    const slots = Math.min(CONCURRENCY - inFlight.size, config.limit - evaluated - inFlight.size);
+    if (slots <= 0) return;
+    const choices = [...pending].filter(([key, candidate]) => !inFlight.has(key) && probed.has(key) && !lookupPending.has(key) && !scores.has(key) && nearby(candidate.node) && valid(candidate.node, key));
     if (!choices.length) return;
     choices.sort((a, b) => distance(a[1].node) - distance(b[1].node));
-    const [key, candidate] = choices[0];
-    busy = true;
+    for (const [key, candidate] of choices.slice(0, slots)) evaluate(key, candidate);
+  }
+  async function evaluate(key, candidate) {
+    inFlight.add(key);
     const version = epoch;
     try {
       const response = await send({type: 'DETECT', item: candidate.item, filterId: config.filterId});
       if (version !== epoch || !active()) return;
       if (response?.stale) { await configure(); return; }
+      if (response?.retryAfterMs) {
+        // Keep this slot reserved while another tab uses the shared capacity.
+        await new Promise(resolve => setTimeout(resolve, response.retryAfterMs));
+        return;
+      }
       if (!Number.isFinite(response?.score) || response.score < 0 || response.score > 1) throw new Error('Invalid score from Jev.');
       remember(scores, key, response.score);
       markChecked(key);
       if (response.source === 'api') evaluated++;
     } catch (e) { if (version === epoch) error = e.message || 'Unable to reach Jev.'; }
-    finally { busy = false; schedule(); }
+    finally { inFlight.delete(key); schedule(); }
   }
   function schedule() {
     if (timer || !active()) return;
     // Coalesce events without resetting the timer on every scroll/mutation.
-    timer = setTimeout(() => { timer = null; discover(); }, 0);
+    timer = setTimeout(() => { timer = null; discover(); }, 50);
   }
   function reset() {
     epoch++; error = ''; checked = 0; evaluated = 0; paused = false;

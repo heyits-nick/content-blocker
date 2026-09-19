@@ -9,10 +9,11 @@ const payload = description => ({status: 'completed', output: [{type: 'message',
 
 test('builds a stateless low-detail vision request with one strict description', () => {
   const request = buildVisionRequest(urls);
-  assert.equal(VISION_MODEL, 'gpt-4.1-mini');
+  assert.equal(VISION_MODEL, 'gpt-5.6-luna');
   assert.equal(request.model, VISION_MODEL);
   assert.equal(request.store, false);
-  assert.equal(request.temperature, 0);
+  assert.equal(request.temperature, undefined);
+  assert.deepEqual(request.reasoning, {effort: 'none'});
   assert.deepEqual(request.input[0].content.slice(1), urls.map(image_url => ({type: 'input_image', image_url, detail: 'low'})));
   assert.deepEqual(request.text.format.schema, {
     type: 'object', properties: {description: {type: 'string'}},

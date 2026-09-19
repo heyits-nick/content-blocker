@@ -123,7 +123,7 @@ async function fixture({nodes = [], cached = new Map(), limit = 120, classify, l
 }
 const covered = node => node.children.some(child => child.dataset.slopShield === 'cover');
 
-test('discovers offscreen passages, prioritizes visible text, and keeps nested tweet text whole', async () => {
+test('checks visible and nearby passages, defers distant content until scroll, and keeps tweet text whole', async () => {
   const distant = new Element('p', passage('distant')); distant.rect.top = 8000; distant.rect.bottom = 8060;
   const above = new Element('p', passage('above')); above.rect.top = -1000; above.rect.bottom = -940;
   const visible = new Element('p', passage('visible'));
@@ -132,10 +132,14 @@ test('discovers offscreen passages, prioritizes visible text, and keeps nested t
   const hidden = new Element('div'); hidden.display = 'none'; hidden.append(new Element('p', passage('hidden')));
   const nav = new Element('nav'); nav.append(new Element('p', passage('navigation')));
   const h = await fixture({nodes: [distant, above, visible, tweet, hidden, nav]});
-  assert.equal(h.detects.length, 4);
+  assert.equal(h.detects.length, 3);
   assert.equal(h.detects[0], visible.text);
   assert.equal(h.detects[1], tweet.innerText);
   assert.equal(h.detects[2], above.text);
+  assert.equal(covered(distant), false);
+  assert.ok(!h.lookups.flat().includes(distant.text));
+  distant.rect.top = 1800; distant.rect.bottom = 1860;
+  h.events.scroll(); await h.flush();
   assert.equal(h.detects[3], distant.text);
   assert.ok([distant, above, visible, tweet].every(covered));
   assert.equal((await h.message('STATUS')).checked, 4);
@@ -203,7 +207,7 @@ test('API errors stop new evaluations but do not stop cached covers', async () =
   assert.equal(h.detects.length, 1);
 });
 
-test('rescan during an outstanding evaluation resumes without parallel DETECT requests', async () => {
+test('rescan during an outstanding evaluation does not duplicate that post', async () => {
   const wait = deferred(), node = new Element('p', passage('rescan'));
   let calls = 0;
   const h = await fixture({nodes: [node], classify: () => ++calls === 1 ? wait.promise : {score: .95, source: 'cache'}});
@@ -305,6 +309,43 @@ test('short tweets can match a topic while tiny generic interface labels are ski
   const h = await fixture({nodes: [tweet, label]});
   assert.deepEqual(h.detects, [tweet.text]);
   assert.ok(covered(tweet)); assert.equal(covered(label), false);
+});
+
+test('runs four posts concurrently, fills freed slots, and does not duplicate pending work', async () => {
+  const nodes = Array.from({length: 7}, (_, i) => new Element('p', passage(`parallel ${i}`)));
+  const waits = nodes.map(() => deferred());
+  const h = await fixture({nodes, classify: text => waits[nodes.findIndex(n => n.text === text)].promise});
+  assert.equal(h.detects.length, 4);
+  h.events.scroll(); h.mutate(); await h.flush();
+  assert.equal(h.detects.length, 4);
+  waits[2].resolve({score: .95, source: 'api'}); await h.flush();
+  assert.ok(covered(nodes[2]), 'completed posts apply without waiting for the slowest post');
+  assert.equal(h.detects.length, 5);
+  waits.forEach(wait => wait.resolve({score: .95, source: 'api'})); await h.flush();
+  assert.equal(h.detects.length, 7);
+  assert.equal((await h.message('STATUS')).busy, false);
+});
+
+test('parallel work reserves the remaining scan budget', async () => {
+  const wait = deferred();
+  const h = await fixture({nodes: Array.from({length: 8}, (_, i) => new Element('p', passage(i))),
+    limit: 2, classify: () => wait.promise});
+  assert.equal(h.detects.length, 2);
+  wait.resolve({score: .95, source: 'api'}); await h.flush();
+  assert.equal(h.detects.length, 2);
+  assert.equal((await h.message('STATUS')).evaluated, 2);
+});
+
+test('temporary worker capacity retries without pausing the scan or consuming budget', async () => {
+  let attempts = 0;
+  const node = new Element('p', passage('capacity'));
+  const h = await fixture({nodes: [node], limit: 1, classify: () => ++attempts === 1
+    ? {retryAfterMs: 500} : {score: .95, source: 'api'}});
+  assert.equal(attempts, 2);
+  const state = await h.message('STATUS');
+  assert.equal(state.error, '');
+  assert.equal(state.evaluated, 1);
+  assert.ok(covered(node));
 });
 
 test('X adapter classifies and covers the whole article with its text and image', async () => {

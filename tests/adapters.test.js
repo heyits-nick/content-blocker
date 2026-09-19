@@ -77,10 +77,11 @@ test('skips unsupported image formats and can use a supported fallback source', 
 
 test('extracts shreddit metadata and post media while excluding avatars and icons', () => {
   const body = new Element({text: '  A long\n post body.  '});
-  const media = new Element({props: {src: 'https://preview.redd.it/post.webp'}});
+  const mediaUrl = 'https://preview.redd.it/post.jpg?width=640&format=pjpg&auto=webp&s=abc';
+  const media = new Element({props: {src: mediaUrl}});
   const avatar = new Element({props: {src: 'https://styles.redditmedia.com/profileIcon_ab.png'}});
   const icon = new Element({attrs: {alt: 'Subreddit icon'}, props: {src: 'https://example.com/icon.png'}});
-  const duplicate = new Element({props: {currentSrc: 'https://preview.redd.it/post.webp'}});
+  const duplicate = new Element({props: {currentSrc: mediaUrl}});
   const flair = new Element({props: {src: 'https://emoji.redditmedia.com/flair.png'}});
   const post = new Element({
     attrs: {
@@ -97,7 +98,7 @@ test('extracts shreddit metadata and post media while excluding avatars and icon
   const result = adapters.forHost('reddit.com').extract(post);
   assert.equal(result.text, 'Platform: Reddit\nTitle: Example title\nBody: A long post body.\nAuthor: alice\nCommunity: r/examples');
   assert.deepEqual([...result.images], [
-    'https://i.redd.it/original.jpg', 'https://preview.redd.it/post.webp', 'https://v.redd.it/poster.jpg'
+    'https://i.redd.it/original.jpg', mediaUrl, 'https://v.redd.it/poster.jpg'
   ]);
 });
 

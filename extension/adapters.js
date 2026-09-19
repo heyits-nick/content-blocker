@@ -1,5 +1,5 @@
 (() => {
-  const SUPPORTED_IMAGE_FORMATS = new Set(['jpg', 'jpeg', 'png', 'webp']);
+  const SUPPORTED_IMAGE_FORMATS = new Set(['jpg', 'jpeg', 'pjpg', 'png', 'webp']);
   const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
   const attr = (node, name) => clean(node?.getAttribute?.(name));
   const all = (node, selector) => [...(node?.querySelectorAll?.(selector) || [])];

@@ -24,7 +24,7 @@ async function fixture(name = 'popup', overrides = {}) {
   await vm.runInNewContext(`(async () => {${source}\n})()`, {
     document, URL, setInterval: fn => { interval = fn; },
     chrome: {
-      runtime: {openOptionsPage() {}, sendMessage: async m => {
+      runtime: {getManifest: () => ({version: '2.2.0'}), openOptionsPage() {}, sendMessage: async m => {
         requests.push(structuredClone(m));
         if (hooks[m.type]) return hooks[m.type](m);
         if (m.type === 'GET_SETTINGS') return structuredClone(settings);
@@ -69,6 +69,20 @@ test('popup preserves failed drafts and shows the still-active saved rule', asyn
   assert.equal(c.instruction.value, 'No politics');
   assert.equal(c['active-summary'].textContent, 'Hide travel content');
   assert.match(c['rule-message'].textContent, /previous filter is still active/);
+});
+
+test('popup exposes the installed version and an explicit image-analysis switch', async () => {
+  const h = await fixture(), c = h.controls;
+  assert.equal(c.version.textContent, 'v2.2.0');
+  assert.equal(c['vision-toggle'].attrs['aria-checked'], 'false');
+  assert.match(c['vision-status'].textContent, /off/i);
+
+  await c['vision-toggle'].events.click();
+  assert.deepEqual(h.requests.filter(m => m.type === 'SAVE_SETTINGS').at(-1),
+    {type: 'SAVE_SETTINGS', threshold: .85, imageDescriptions: true});
+  assert.equal(h.settings.imageDescriptions, true);
+  assert.equal(c['vision-toggle'].attrs['aria-checked'], 'true');
+  assert.match(c['vision-status'].textContent, /on/i);
 });
 
 test('clearing a rule works without an OpenAI key and does not report active filtering', async () => {

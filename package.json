@@ -1,6 +1,6 @@
 {
   "name": "content-blocker",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
   "description": "Chrome extension that filters X and Reddit posts using personal instructions, OpenAI vision, and Jev",

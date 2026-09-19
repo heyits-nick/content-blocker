@@ -9,7 +9,10 @@ function showDetail() {
  $('choose').hidden = !!e; $('detail').hidden = !e; if (!e) return;
  $('event-title').textContent = labels[e.kind] || e.kind;
  $('event-status').textContent = e.state.toUpperCase();
- $('event-meta').textContent = `${new Date(e.startedAt).toLocaleString()} · ${e.origin || 'Extension'} · ${e.durationMs ?? '…'} ms${e.score != null ? ` · Score ${Math.round(e.score * 100)}/100` : ''}`;
+ const timing = e.visionModel
+   ? `${e.totalDurationMs ?? '…'} ms total · Vision ${e.visionDurationMs ?? '…'} ms (${e.visionSource || 'api'}) · Jev ${e.jevDurationMs ?? '…'} ms · ${e.visionModel}`
+   : `${e.durationMs ?? '…'} ms`;
+ $('event-meta').textContent = `${new Date(e.startedAt).toLocaleString()} · ${e.origin || 'Extension'} · ${timing}${e.score != null ? ` · Score ${Math.round(e.score * 100)}/100` : ''}`;
  $('event-note').textContent = e.kind === 'cache' ? 'Reused a saved score. No API request was sent.' : e.kind === 'shared' ? 'Reused an evaluation already in progress. No additional API request was sent.' : e.response?.truncated ? 'Response preview truncated at 16 KB.' : 'Request and response bodies from the Jev API. Authorization is never recorded.';
  $('event-error').textContent = e.error || '';
  $('passage').textContent = e.passage;

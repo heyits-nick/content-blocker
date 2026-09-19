@@ -1,5 +1,5 @@
-export const VISION_MODEL = 'gpt-4.1-mini';
-export const VISION_PIPELINE_VERSION = 1;
+export const VISION_MODEL = 'gpt-5.6-luna';
+export const VISION_PIPELINE_VERSION = 2;
 
 const ENDPOINT = 'https://api.openai.com/v1/responses';
 const MAX_IMAGES = 4;
@@ -39,7 +39,7 @@ export function buildVisionRequest(imageUrls) {
     }],
     store: false,
     max_output_tokens: 300,
-    temperature: 0,
+    reasoning: {effort: 'none'},
     text: {format: {
       type: 'json_schema', name: 'image_description', strict: true,
       schema: {

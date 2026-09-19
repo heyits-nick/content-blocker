@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
+import {ScoreCache} from '../extension/score-cache.js';
 
 const event = () => ({addListener() {}});
 const storage = initial => {
@@ -74,7 +75,7 @@ async function fixture(t, initial = {}) {
     return new Promise(resolve => listener(message, from, resolve));
   };
   return {send, local, requests, notifications, registrations, injections, responses,
-    removeTab: id => tabRemoved(id)};
+    removeTab: id => tabRemoved(id), restart: () => import(`../extension/background.js?test=${++instance}`)};
 }
 
 test('bulk cache lookup stays independent of API work and validates site access', async t => {
@@ -105,7 +106,7 @@ test('media posts are described by OpenAI before Jev and reuse the combined verd
   assert.deepEqual(await h.send({type: 'DETECT', item}), {score: .95, source: 'api'});
   assert.equal(h.requests.length, 2);
   assert.equal(h.requests[0].provider, 'openai');
-  assert.equal(h.requests[0].body.model, 'gpt-4.1-mini');
+  assert.equal(h.requests[0].body.model, 'gpt-5.6-luna');
   assert.deepEqual(h.requests[0].body.input[0].content[1],
     {type: 'input_image', image_url: item.images[0], detail: 'low'});
   assert.equal(h.requests[1].provider, 'jev');
@@ -135,6 +136,75 @@ test('a rejected image falls back to text without poisoning the media cache', as
   assert.deepEqual(h.requests.map(request => request.provider), ['openai', 'jev', 'openai', 'jev']);
   assert.match(h.requests[3].body.state, /Visual description: A red bus\./);
   assert.deepEqual(await h.send({type: 'CACHE_LOOKUP', items: [item]}), {scores: [.9]});
+});
+
+test('four media posts run concurrently, each keeping its own vision description and timing', async t => {
+  const h = await fixture(t), waits = Array.from({length: 4}, deferred);
+  h.responses.openai = body => waits[Number(new URL(body.input[0].content[1].image_url).pathname.slice(1))].promise;
+  const items = Array.from({length: 5}, (_, i) => ({text: passage(`parallel ${i}`), images: [`https://example.com/${i}`]}));
+  const pending = items.slice(0, 4).map(item => h.send({type: 'DETECT', item}));
+  try {
+    await until(() => h.requests.length === 4);
+    const overflow = await h.send({type: 'DETECT', item: items[4]});
+    assert.ok(overflow.retryAfterMs > 0);
+    assert.equal(overflow.error, undefined);
+    const otherTab = await h.send({type: 'DETECT', item: items[4]},
+      {...sender, tab: {id: 2}, documentId: 'other'});
+    assert.ok(otherTab.retryAfterMs > 0, 'global capacity also defers other tabs');
+    assert.equal(h.requests.length, 4, 'capacity retries send no paid request');
+    waits[2].resolve(visionResponse('Description for image 2.'));
+    assert.equal((await pending[2]).score, .95);
+    assert.equal(h.requests.filter(r => r.provider === 'jev').length, 1);
+  } finally {
+    waits.forEach((wait, i) => wait.resolve(visionResponse(`Description for image ${i}.`)));
+    await Promise.all(pending);
+  }
+  const jev = h.requests.filter(r => r.provider === 'jev');
+  assert.equal(jev.length, 4);
+  for (let i = 0; i < 4; i++) assert.ok(jev.some(r => r.body.state.includes(`parallel ${i}`) &&
+    r.body.state.includes(`Description for image ${i}.`)));
+  const logs = await h.send({type: 'GET_LOGS'}, trusted);
+  assert.equal(logs.entries.length, 4);
+  for (const entry of logs.entries) {
+    assert.equal(entry.visionModel, 'gpt-5.6-luna');
+    assert.equal(entry.visionSource, 'api');
+    assert.ok(entry.visionDurationMs >= 0);
+    assert.equal(entry.jevDurationMs, entry.durationMs);
+    assert.ok(entry.totalDurationMs >= entry.visionDurationMs + entry.jevDurationMs);
+  }
+});
+
+test('description cache survives a filter change and a worker restart, but not a changed image', async t => {
+  const h = await fixture(t);
+  const item = {text: passage('reused photo'), images: ['https://example.com/reuse.jpg']};
+  await h.send({type: 'DETECT', item});
+  await h.send({type: 'SAVE_INSTRUCTION', instruction: 'No politics'}, trusted);
+  await h.send({type: 'DETECT', item});
+  assert.equal(h.requests.filter(r => r.provider === 'openai' && Array.isArray(r.body.input[0].content)).length, 1);
+  assert.equal(h.requests.filter(r => r.provider === 'jev').length, 2);
+  const logs = await h.send({type: 'GET_LOGS'}, trusted);
+  assert.equal(logs.entries.at(-1).visionSource, 'cache');
+  await h.restart();
+  await h.send({type: 'DETECT', item: {...item, text: passage('reused photo with new caption')}});
+  assert.equal(h.requests.filter(r => r.provider === 'openai' && Array.isArray(r.body.input[0].content)).length, 1);
+  assert.equal(h.requests.filter(r => r.provider === 'jev').length, 3);
+  await h.send({type: 'DETECT', item: {...item, images: ['https://example.com/new.jpg']}});
+  assert.equal(h.requests.filter(r => r.provider === 'openai' && Array.isArray(r.body.input[0].content)).length, 2);
+});
+
+test('changing the rule cancels all four vision jobs without sending stale descriptions to Jev', async t => {
+  const h = await fixture(t), wait = deferred();
+  h.responses.openai = body => Array.isArray(body.input[0].content) ? wait.promise : compiledResponse(body.input[0].content);
+  const jobs = Array.from({length: 4}, (_, i) => h.send({type: 'DETECT', item: {
+    text: passage(`cancel ${i}`), images: [`https://example.com/cancel-${i}.jpg`]
+  }}));
+  try {
+    await until(() => h.requests.length === 4);
+    await h.send({type: 'SAVE_INSTRUCTION', instruction: 'No politics'}, trusted);
+    assert.ok(h.requests.slice(0, 4).every(r => r.init.signal.aborted));
+  } finally { wait.resolve(visionResponse('An old description.')); }
+  assert.deepEqual(await Promise.all(jobs), Array.from({length: 4}, () => ({stale: true})));
+  assert.equal(h.requests.some(r => r.provider === 'jev'), false);
 });
 
 test('media posts remain text-classifiable after the optional OpenAI key is removed', async t => {
@@ -208,15 +278,24 @@ test('closing the originating tab aborts vision before Jev or cache writes', asy
 
 test('a shared evaluation survives when only its originating tab closes', async t => {
   const h = await fixture(t), wait = deferred();
+  let shared = false;
+  const getOrCompute = ScoreCache.prototype.getOrCompute;
+  t.mock.method(ScoreCache.prototype, 'getOrCompute', function(key, compute, onSource) {
+    return getOrCompute.call(this, key, compute, source => {
+      if (source === 'shared') shared = true;
+      onSource(source);
+    });
+  });
   h.responses.openai = body => Array.isArray(body.input[0].content) ? wait.promise : compiledResponse(body.input[0].content);
   const item = {text: passage('shared after close'), images: ['https://example.com/shared.jpg']};
   const first = h.send({type: 'DETECT', item});
   await until(() => h.requests.length === 1);
   const second = h.send({type: 'DETECT', item}, {...sender, tab: {id: 2}, documentId: 'document-two'});
-  for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
-  h.removeTab(1);
-  assert.equal(h.requests[0].init.signal.aborted, false);
-  wait.resolve(visionResponse('A shared image.'));
+  try {
+    await until(() => shared);
+    h.removeTab(1);
+    assert.equal(h.requests[0].init.signal.aborted, false);
+  } finally { wait.resolve(visionResponse('A shared image.')); }
   assert.deepEqual(await first, {stale: true});
   assert.deepEqual(await second, {score: .95, source: 'shared'});
   assert.deepEqual(h.requests.map(request => request.provider), ['openai', 'jev']);

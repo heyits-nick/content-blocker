@@ -39,13 +39,13 @@ flowchart TD
     Input[Save your instruction] --> OpenAI[OpenAI creates a structured rule]
     OpenAI --> Saved[Validate and save the rule]
     Saved --> Reset[Remove old covers and reset page scores]
-    Page[Discover loaded posts or page text] --> Extract[X/Reddit post adapter or generic text extraction]
+    Page[Visible content plus two screens of lookahead] --> Extract[X/Reddit post adapter or generic text extraction]
     Extract --> Memory{Score in page memory?}
     Memory -->|Yes| Threshold{Matches your threshold?}
     Memory -->|No| Cache[Look up persistent scores in batches]
     Cache -->|Hit| Threshold
     Cache -->|Miss| Media{Image descriptions enabled and media present?}
-    Media -->|Yes| Vision[GPT-4.1 mini describes up to 4 images at low detail]
+    Media -->|Yes| Vision[Cached description or GPT-5.6 Luna describes up to 4 images]
     Media -->|No| Jev[Jev evaluates text against your saved rule]
     Vision --> Jev[Jev evaluates text plus the visual description]
     Jev --> Persist[Validate and cache score]
@@ -64,9 +64,11 @@ Implementation references: [OpenAI structured outputs](https://developers.openai
 
 ### Page classification and caching
 
-The page script discovers eligible content throughout the mounted DOM, including off-screen content. X and Reddit adapters select whole post containers and extract post text, author/community metadata, image alt text, and up to four HTTPS image or video-poster URLs exposed in the post. Other sites use the existing text-only passage discovery. Visible and nearby content is prioritized. The extension never fetches unloaded posts or calls a website's private API.
+The page script lazily classifies visible content and content within two viewport heights of the screen, prioritizing visible posts. More distant content waits until scrolling brings it nearby. X and Reddit adapters select whole post containers and extract post text, author/community metadata, image alt text, and up to four HTTPS image or video-poster URLs exposed in the post. Other sites use text-only passage discovery. DOM checks are coalesced at 50 ms. The extension never fetches unloaded posts or calls a website's private API.
 
-On an uncached X or Reddit post with media, a saved OpenAI key, and image descriptions enabled, `gpt-4.1-mini` receives the selected URLs and produces one low-detail factual description. The description is appended to the extracted post data for Jev. Image files are not downloaded by the extension, and video or audio content is not analyzed; only a video's poster URL can be described. Disabling image descriptions or removing the OpenAI key makes these posts use extracted text and metadata only.
+On an uncached X or Reddit post with media, a saved OpenAI key, and image descriptions enabled, `gpt-5.6-luna` receives the selected URLs with `detail: low`, `reasoning.effort: none`, and structured output. The description is appended to the extracted post data for Jev. Up to four posts run concurrently; each post still waits for its own visual description before Jev, and completed decisions apply independently. Image files are not downloaded by the extension, and video or audio content is not analyzed; only a video's poster URL can be described. Disabling image descriptions or removing the OpenAI key makes these posts use extracted text and metadata only.
+
+The latest 256 successful visual descriptions are cached in trusted browser-session storage, keyed by a hash of the image URLs, vision model, and pipeline version. Changing your rule or a post's caption can reuse its description while still obtaining a new Jev decision. This cache survives service-worker restarts, but clears with the browser session or extension reload; it stores no raw image URLs. Rejected descriptions are not cached.
 
 Page memory retains up to 10,000 recent content scores after their DOM nodes disappear. Returning posts can receive covers without another background message. Persistent cache probes run in batches of 64 independently of slow provider evaluations, and cache hits still work when the new-evaluation budget is exhausted or an API error has paused new requests.
 
@@ -80,9 +82,9 @@ Persistent scores are keyed by a SHA-256 fingerprint. Text-only fingerprints cov
 | --- | --- |
 | OpenAI and TypeSafe API keys | Trusted extension local storage, not synced; used only by the background worker. |
 | Original instruction and compiled rule | Trusted local extension storage; the instruction goes to OpenAI when compiling, and the compiled rule accompanies Jev evaluations. |
-| Eligible page text; X/Reddit post text, author/community metadata, and image alt text | Goes to TypeSafe for uncached evaluations on enabled sites, including off-screen content already loaded. It is not sent to OpenAI for image description. |
-| X/Reddit image and poster URLs | When explicitly enabled, up to four HTTPS URLs exposed in each post go to OpenAI `gpt-4.1-mini` for a low-detail description. URLs may include access-bearing query parameters. The extension does not send video or audio content. |
-| Generated visual description | Appended to the post text sent to TypeSafe and included in the local Jev request log. |
+| Eligible page text; X/Reddit post text, author/community metadata, and image alt text | Goes to TypeSafe for uncached evaluations on enabled sites, within the visible area and two-screen lookahead. It is not sent to OpenAI for image description. |
+| X/Reddit image and poster URLs | When explicitly enabled, up to four HTTPS URLs exposed in each nearby post go to OpenAI `gpt-5.6-luna` for a low-detail description. URLs may include access-bearing query parameters. The extension does not send video or audio content. |
+| Generated visual description | Appended to the post text sent to TypeSafe, included in the local Jev request log, and cached in trusted session storage for up to 256 sets of images. |
 | Recent content and scores | Page memory, up to 10,000 scores; reset on reload or rule change. |
 | Content fingerprints and scores | Local extension storage, up to 10,000 entries across reloads and browser restarts. Raw media URLs are not persisted in this cache. |
 | Jev request log | Trusted extension session storage, latest 100 events, cleared on browser restart or extension reload. |
@@ -95,13 +97,13 @@ Filtering is off on a website until enabled. Disabling a site removes its automa
 
 The inspector records Jev request bodies (including your rule), response bodies, scores, status codes, timing, errors, and individual cache/shared results. For an uncached media post, the Jev request can include the generated visual description. OpenAI rule-compilation and image-description requests, batch cache probes, and page-memory reuse are not logged individually. Logs contain passage text and site origins locally; exports contain those details. Authorization headers are excluded and the active TypeSafe key is redacted from logged data.
 
-Recording can be paused or cleared independently of cached classification scores. Response previews are limited to 16 KB. In-flight requests may finish updating existing events after recording is paused.
+Media entries include `visionModel`, `visionSource` (API, cache, or fallback), `visionDurationMs`, `jevDurationMs`, and `totalDurationMs`. The original `durationMs` remains Jev-only for compatibility; total timing begins at classification, before vision. The inspector displays the breakdown. Recording can be paused or cleared independently of cached scores and descriptions. Response previews are limited to 16 KB. In-flight requests may finish updating existing events after recording is paused.
 
 ## Limits
 
 - X and Reddit use whole-post adapters with extracted post data and up to four HTTPS image or video-poster URLs. Generic sites remain text-only. Video and audio content, embedded frames, PDFs, shadow-root content, browser pages, and Chrome Web Store pages are outside scope.
 - X/Reddit post text may be short; generic page passages must be at least 20 characters. The final passage sent to Jev is limited to 4,000 characters. The adapter accepts JPEG, PNG, and WebP media URLs (or extensionless URLs); unsupported, animated, or inaccessible media may be skipped or rejected by OpenAI.
-- Each scan permits **120 new Jev API evaluations**, with one pending evaluation per page and up to four across the extension. Cached and shared scores do not consume the page budget. Up to 10,000 distinct content items can be queued at once.
+- Each scan permits **120 new Jev API evaluations**, with up to four pending evaluations per page and four across the extension. Pages wait and retry admission when another tab occupies the slots; waiting does not send a paid request. Pending evaluations reserve budget to prevent overshooting. Cached and shared scores do not consume the page budget. Up to 10,000 nearby content items can be queued at once.
 - With image descriptions enabled, an uncached media-aware post can use one OpenAI image-description request and one Jev request. Disabling them or removing the OpenAI key retains text-and-metadata filtering with an already-saved rule.
 - Each document has an in-memory limit of 360 uncached evaluations per hour; worker restarts reset this guardrail. It is not a provider billing cap.
 - A media description and its Jev evaluation share a 20-second timeout. OpenAI rule compilation times out after 25 seconds. There are no automatic paid retries.

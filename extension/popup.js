@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 let tab, origin, settings, working = false, saving = false, draftDirty = false, refreshBusy = false, refreshRevision = 0;
 const send = async m => { const r = await chrome.runtime.sendMessage(m); if (r.error) throw new Error(r.error); return r; };
+$('version').textContent = `v${chrome.runtime.getManifest().version}`;
 function message(id, text, error = false) { $(id).textContent = text; $(id).classList.toggle('error', error); }
 function updateCount() { $('count').textContent = `${$('instruction').value.length} / 2000`; }
 function showRule(s) {
@@ -21,16 +22,22 @@ async function refresh() {
     if (version !== refreshRevision) return;
     settings = s; showRule(s);
     const enabled = !!origin && s.sites.includes(origin);
+    const visionEnabled = s.openaiConfigured && s.imageDescriptions === true;
     $('toggle').disabled = !origin || working || (!enabled && (!s.configured || !s.filterReady));
     $('toggle').setAttribute('aria-checked', String(enabled));
     $('status').classList.toggle('on', enabled);
+    $('vision-toggle').disabled = working || !s.openaiConfigured;
+    $('vision-toggle').setAttribute('aria-checked', String(visionEnabled));
+    $('vision-status').classList.toggle('on', visionEnabled);
+    $('vision-status').textContent = !s.openaiConfigured ? 'Add an OpenAI key in Settings' :
+      visionEnabled ? 'OpenAI vision on' : 'OpenAI vision off';
     $('rescan').disabled = $('reveal').disabled = !enabled || working || !s.configured || !s.filterReady;
     let state;
     if (enabled) try { state = await chrome.tabs.sendMessage(tab.id, {type: 'STATUS'}); } catch {}
     if (version !== refreshRevision) return;
     $('covered').textContent = state?.covered || 0;
     $('checked').textContent = state?.checked || 0;
-    $('status').textContent = !origin ? 'Unavailable on this page' : !s.configured ? 'Add a TypeSafe key in Settings' : !s.filterReady ? 'Save a filter to start' : !enabled ? 'Off on this site' : !state ? 'Refresh the page to start' : state.error ? 'Scan paused' : state.busy ? 'Checking with Jev…' : state.paused ? 'All text revealed' : state.limit ? 'New scan limit reached · cache active' : 'Filtering this site';
+    $('status').textContent = !origin ? 'Unavailable on this page' : !s.configured ? 'Add a TypeSafe key in Settings' : !s.filterReady ? 'Save a filter to start' : !enabled ? 'Off on this site' : !state ? 'Refresh the page to start' : state.error ? 'Scan paused' : state.busy ? 'Checking posts…' : state.paused ? 'All text revealed' : state.limit ? 'New scan limit reached · cache active' : 'Filtering this site';
     if (state?.error) message('message', state.error, true);
   } finally { refreshBusy = false; }
 }
@@ -72,6 +79,17 @@ $('toggle').addEventListener('click', async () => {
       if (!granted) throw new Error('Site access was not granted. Filtering stays off.');
     }
     await send({type: 'SET_SITE', origin, enabled, tabId: tab.id});
+  } catch (e) { message('message', e.message, true); }
+  finally { working = false; await refresh().catch(e => message('message', e.message, true)); }
+});
+$('vision-toggle').addEventListener('click', async () => {
+  if (working || !settings?.openaiConfigured) return;
+  const enabled = settings.imageDescriptions !== true;
+  working = true; $('vision-toggle').disabled = true; message('message', '');
+  try {
+    await send({type: 'SAVE_SETTINGS', threshold: settings.threshold, imageDescriptions: enabled});
+    message('message', enabled ? 'Image analysis enabled. New post image URLs will be sent to OpenAI.' :
+      'Image analysis disabled. Posts will be classified from text only.');
   } catch (e) { message('message', e.message, true); }
   finally { working = false; await refresh().catch(e => message('message', e.message, true)); }
 });

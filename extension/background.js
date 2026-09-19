@@ -16,8 +16,18 @@ const cache = new ScoreCache({
   set: async values => { await ready; return chrome.storage.local.set(values); }
 });
 const network = new Map();
-const active = new Map();
+const active = new Set();
 const quotas = new Map();
+const VISION_CACHE_KEY = 'visualDescriptionsV1';
+const descriptions = new Map();
+let descriptionWrites = Promise.resolve();
+const descriptionsReady = sessionReady.then(async () => {
+  const stored = (await chrome.storage.session.get(VISION_CACHE_KEY))[VISION_CACHE_KEY];
+  if (Array.isArray(stored)) for (const entry of stored.slice(-256)) {
+    if (Array.isArray(entry) && /^[a-f0-9]{64}$/.test(entry[0]) && typeof entry[1] === 'string' &&
+        entry[1].length > 0 && entry[1].length <= 1000) descriptions.set(entry[0], entry[1]);
+  }
+}).catch(() => {});
 const CONTENT_SCRIPTS = ['adapters.js', 'content.js'];
 let revision = 0;
 let instructionRevision = 0, compiler = null, settingsWrites = Promise.resolve();
@@ -78,6 +88,24 @@ const passageWithVision = (text, description) => {
   return normalizePassage(`${text.slice(0, 4000 - suffix.length)}${suffix}`);
 };
 
+async function describeCached(images, apiKey, signal) {
+  const key = await hash(JSON.stringify({model: VISION_MODEL, version: VISION_PIPELINE_VERSION, images}));
+  await descriptionsReady;
+  if (descriptions.has(key)) {
+    const description = descriptions.get(key);
+    descriptions.delete(key); descriptions.set(key, description);
+    return {description, source: 'cache'};
+  }
+  const description = await describeImages(images, apiKey, signal);
+  signal.throwIfAborted();
+  descriptions.set(key, description);
+  while (descriptions.size > 256) descriptions.delete(descriptions.keys().next().value);
+  descriptionWrites = descriptionWrites.catch(() => {}).then(() =>
+    chrome.storage.session.set({[VISION_CACHE_KEY]: [...descriptions]}));
+  await descriptionWrites.catch(() => {});
+  return {description, source: 'api'};
+}
+
 async function lookupScores(message, sender) {
   const version = revision;
   const origin = originOf(sender.url);
@@ -98,6 +126,11 @@ async function lookupScores(message, sender) {
 // Log-storage failures must not fail classification.
 async function loggedDetect(text, question, apiKey, signal, context = {}) {
   const startedAt = Date.now();
+  const timing = () => {
+    const now = Date.now();
+    return {durationMs: now - startedAt, jevDurationMs: now - startedAt,
+      totalDurationMs: now - (context.pipelineStartedAt ?? startedAt)};
+  };
   const entry = {kind: 'api', state: 'pending', startedAt, passage: text, ...context,
     request: {method: 'POST', url: 'https://api.typesafe.ai/v1/systemone', body: buildRequest(text, question)},
     response: null, score: null, error: null};
@@ -111,10 +144,10 @@ async function loggedDetect(text, question, apiKey, signal, context = {}) {
       }
       return response;
     });
-    await log.update(id, {state: 'success', score, durationMs: Date.now() - startedAt}).catch(() => {});
+    await log.update(id, {state: 'success', score, ...timing()}).catch(() => {});
     return score;
   } catch (error) {
-    await log.update(id, redact({state: 'error', error: error.message, durationMs: Date.now() - startedAt}, apiKey)).catch(() => {});
+    await log.update(id, redact({state: 'error', error: error.message, ...timing()}, apiKey)).catch(() => {});
     throw error;
   }
 }
@@ -208,22 +241,23 @@ async function classify(message, sender) {
   const item = normalizeItem(message.item ?? message.text);
   const useVision = s.imageDescriptions === true && !!s.openaiApiKey && item.images.length > 0;
   const documentKey = `${sender.tab.id}:${sender.documentId || sender.url}`;
-  if (active.has(documentKey)) throw new Error('A scan is already running.');
-  const request = {};
-  active.set(documentKey, request);
+  if ([...active].filter(request => request.documentKey === documentKey).length >= 4) return {retryAfterMs: 500};
+  const request = {documentKey};
+  active.add(request);
   try {
     // Model, pipeline, content, and rubric changes invalidate media scores.
     // Origins, DOM IDs and thresholds do not affect classification or cache keys.
     let key = await passageKey(item, s.filter.question, useVision);
-    const stillRequested = currentKey => active.get(documentKey) === request ||
-      [...active.values()].some(candidate => candidate.key === currentKey);
+    const stillRequested = currentKey => active.has(request) ||
+      [...active].some(candidate => candidate.key === currentKey);
     let source;
     const startedAt = Date.now();
+    let visionDurationMs = 0, visionSource = 'none';
     const evaluate = (currentKey, withVision) => {
       request.key = currentKey;
       return cache.getOrCompute(currentKey, async () => {
         if (version !== revision || !stillRequested(currentKey)) throw new Error('Scan cancelled.');
-        if (network.size >= 4) throw new Error('Other tabs are scanning. Try again shortly.');
+        if (network.size >= 4) throw Object.assign(new Error('Scanner busy.'), {name: 'ScanBusyError'});
         const quota = quotas.get(documentKey) || {count: 0, since: Date.now()};
         if (Date.now() - quota.since > 3600000) { quota.count = 0; quota.since = Date.now(); }
         if (quota.count >= 360) throw new Error('Hourly scan limit reached for this page.');
@@ -235,12 +269,21 @@ async function classify(message, sender) {
         network.set(currentKey, controller);
         const timer = setTimeout(() => controller.abort(), 20000);
         try {
-          const description = withVision ? await describeImages(item.images, s.openaiApiKey, controller.signal) : '';
+          let description = '';
+          if (withVision) {
+            const visionStartedAt = Date.now();
+            try {
+              const visual = await describeCached(item.images, s.openaiApiKey, controller.signal);
+              description = visual.description; visionSource = visual.source;
+            } finally { visionDurationMs += Date.now() - visionStartedAt; }
+          }
           if (controller.signal.aborted || version !== revision || !stillRequested(currentKey)) throw new Error('Scan cancelled.');
           const passage = description ? passageWithVision(item.text, description) : item.text;
           const result = await loggedDetect(passage, s.filter.question, s.apiKey, controller.signal,
             {origin, passageHash: currentKey, imageCount: item.images.length, visionUsed: !!description,
-              visionFallback: useVision && !withVision});
+              visionFallback: useVision && !withVision, visionModel: useVision ? VISION_MODEL : null,
+              visionSource: useVision && !withVision ? 'fallback' : visionSource,
+              visionDurationMs, pipelineStartedAt: startedAt});
           if (controller.signal.aborted || version !== revision || !stillRequested(currentKey)) throw new Error('Scan cancelled.');
           return result;
         } finally { clearTimeout(timer); network.delete(currentKey); }
@@ -253,14 +296,15 @@ async function classify(message, sender) {
       key = await passageKey(item, s.filter.question, false);
       score = await evaluate(key, false);
     }
-    if (version !== revision || active.get(documentKey) !== request) return {stale: true};
+    if (version !== revision || !active.has(request)) return {stale: true};
     if (source !== 'api') await log.start(redact({kind: source, state: 'success', startedAt, durationMs: Date.now() - startedAt, origin, passageHash: key, passage: item.text, imageCount: item.images.length, score, request: null, response: null, error: null}, s.apiKey)).catch(() => {});
-    if (version !== revision || active.get(documentKey) !== request) return {stale: true};
+    if (version !== revision || !active.has(request)) return {stale: true};
     return {score, source};
   } catch (error) {
     if (version !== revision) return {stale: true};
+    if (error.name === 'ScanBusyError') return {retryAfterMs: 500};
     throw error;
-  } finally { if (active.get(documentKey) === request) active.delete(documentKey); }
+  } finally { active.delete(request); }
 }
 
 async function handle(m, sender) {
@@ -330,10 +374,10 @@ chrome.permissions.onRemoved.addListener(() => (async () => {
 })().catch(() => {}));
 chrome.tabs.onRemoved.addListener(id => {
   const removed = [];
-  for (const [documentKey, request] of active) if (documentKey.startsWith(`${id}:`)) {
-    removed.push(request); active.delete(documentKey);
+  for (const request of active) if (request.documentKey.startsWith(`${id}:`)) {
+    removed.push(request); active.delete(request);
   }
   for (const request of removed) if (request.key &&
-      ![...active.values()].some(candidate => candidate.key === request.key)) network.get(request.key)?.abort();
+      ![...active].some(candidate => candidate.key === request.key)) network.get(request.key)?.abort();
   for (const key of quotas.keys()) if (key.startsWith(`${id}:`)) quotas.delete(key);
 });
