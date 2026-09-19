@@ -116,6 +116,27 @@ test('media posts are described by OpenAI before Jev and reuse the combined verd
   assert.equal(h.requests.length, 2);
 });
 
+test('a rejected image falls back to text without poisoning the media cache', async t => {
+  const h = await fixture(t);
+  const item = {text: 'Platform: X Author: @traveler Post: Morning commute',
+    images: ['https://pbs.twimg.com/media/example.jpg']};
+  let attempts = 0;
+  h.responses.openai = async () => ++attempts === 1
+    ? new Response('', {status: 400})
+    : visionResponse('A red bus.');
+  h.responses.jev = async body => scoreResponse(body.state.includes('Visual description:') ? .9 : .2);
+
+  assert.deepEqual(await h.send({type: 'DETECT', item}), {score: .2, source: 'api'});
+  assert.doesNotMatch(h.requests[1].body.state, /Visual description:/);
+  assert.deepEqual(await h.send({type: 'CACHE_LOOKUP', items: [item]}), {scores: [null]});
+  assert.deepEqual(await h.send({type: 'CACHE_LOOKUP', items: [{text: item.text, images: []}]}), {scores: [.2]});
+
+  assert.deepEqual(await h.send({type: 'DETECT', item}), {score: .9, source: 'api'});
+  assert.deepEqual(h.requests.map(request => request.provider), ['openai', 'jev', 'openai', 'jev']);
+  assert.match(h.requests[3].body.state, /Visual description: A red bus\./);
+  assert.deepEqual(await h.send({type: 'CACHE_LOOKUP', items: [item]}), {scores: [.9]});
+});
+
 test('media posts remain text-classifiable after the optional OpenAI key is removed', async t => {
   const h = await fixture(t, {openaiApiKey: ''});
   const item = {text: passage('image alt text'), images: ['https://i.redd.it/example.jpg']};

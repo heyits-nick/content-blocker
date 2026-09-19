@@ -96,7 +96,9 @@ export async function describeImages(imageUrls, apiKey, signal, fetcher = fetch)
       403: 'Your OpenAI API key cannot access this model.',
       429: 'OpenAI rate limit reached. Wait a moment and try again.'
     };
-    throw new Error(messages[response.status] || `OpenAI image description unavailable (HTTP ${response.status}). Try again later.`);
+    const error = new Error(messages[response.status] || `OpenAI image description unavailable (HTTP ${response.status}). Try again later.`);
+    if (response.status === 400) error.name = 'OpenAIImageRejectedError';
+    throw error;
   }
   let body;
   try { body = await response.json(); } catch { throw invalidResponse(); }

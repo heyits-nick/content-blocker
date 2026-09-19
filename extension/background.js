@@ -214,35 +214,45 @@ async function classify(message, sender) {
   try {
     // Model, pipeline, content, and rubric changes invalidate media scores.
     // Origins, DOM IDs and thresholds do not affect classification or cache keys.
-    const key = await passageKey(item, s.filter.question, useVision);
-    request.key = key;
-    const stillRequested = () => active.get(documentKey) === request ||
-      [...active.values()].some(candidate => candidate.key === key);
+    let key = await passageKey(item, s.filter.question, useVision);
+    const stillRequested = currentKey => active.get(documentKey) === request ||
+      [...active.values()].some(candidate => candidate.key === currentKey);
     let source;
     const startedAt = Date.now();
-    const score = await cache.getOrCompute(key, async () => {
-      if (version !== revision || !stillRequested()) throw new Error('Scan cancelled.');
-      if (network.size >= 4) throw new Error('Other tabs are scanning. Try again shortly.');
-      const quota = quotas.get(documentKey) || {count: 0, since: Date.now()};
-      if (Date.now() - quota.since > 3600000) { quota.count = 0; quota.since = Date.now(); }
-      if (quota.count >= 360) throw new Error('Hourly scan limit reached for this page.');
-      quota.count++;
-      quotas.set(documentKey, quota);
-      if (quotas.size > 500) quotas.delete(quotas.keys().next().value);
-      const controller = new AbortController();
-      request.controller = controller;
-      network.set(key, controller);
-      const timer = setTimeout(() => controller.abort(), 20000);
-      try {
-        const description = useVision ? await describeImages(item.images, s.openaiApiKey, controller.signal) : '';
-        if (controller.signal.aborted || version !== revision || !stillRequested()) throw new Error('Scan cancelled.');
-        const passage = description ? passageWithVision(item.text, description) : item.text;
-        const result = await loggedDetect(passage, s.filter.question, s.apiKey, controller.signal,
-          {origin, passageHash: key, imageCount: item.images.length, visionUsed: !!description});
-        if (controller.signal.aborted || version !== revision || !stillRequested()) throw new Error('Scan cancelled.');
-        return result;
-      } finally { clearTimeout(timer); network.delete(key); }
-    }, value => {source = value;});
+    const evaluate = (currentKey, withVision) => {
+      request.key = currentKey;
+      return cache.getOrCompute(currentKey, async () => {
+        if (version !== revision || !stillRequested(currentKey)) throw new Error('Scan cancelled.');
+        if (network.size >= 4) throw new Error('Other tabs are scanning. Try again shortly.');
+        const quota = quotas.get(documentKey) || {count: 0, since: Date.now()};
+        if (Date.now() - quota.since > 3600000) { quota.count = 0; quota.since = Date.now(); }
+        if (quota.count >= 360) throw new Error('Hourly scan limit reached for this page.');
+        quota.count++;
+        quotas.set(documentKey, quota);
+        if (quotas.size > 500) quotas.delete(quotas.keys().next().value);
+        const controller = new AbortController();
+        request.controller = controller;
+        network.set(currentKey, controller);
+        const timer = setTimeout(() => controller.abort(), 20000);
+        try {
+          const description = withVision ? await describeImages(item.images, s.openaiApiKey, controller.signal) : '';
+          if (controller.signal.aborted || version !== revision || !stillRequested(currentKey)) throw new Error('Scan cancelled.');
+          const passage = description ? passageWithVision(item.text, description) : item.text;
+          const result = await loggedDetect(passage, s.filter.question, s.apiKey, controller.signal,
+            {origin, passageHash: currentKey, imageCount: item.images.length, visionUsed: !!description,
+              visionFallback: useVision && !withVision});
+          if (controller.signal.aborted || version !== revision || !stillRequested(currentKey)) throw new Error('Scan cancelled.');
+          return result;
+        } finally { clearTimeout(timer); network.delete(currentKey); }
+      }, value => {source = value;});
+    };
+    let score;
+    try { score = await evaluate(key, useVision); }
+    catch (error) {
+      if (!useVision || error.name !== 'OpenAIImageRejectedError') throw error;
+      key = await passageKey(item, s.filter.question, false);
+      score = await evaluate(key, false);
+    }
     if (version !== revision || active.get(documentKey) !== request) return {stale: true};
     if (source !== 'api') await log.start(redact({kind: source, state: 'success', startedAt, durationMs: Date.now() - startedAt, origin, passageHash: key, passage: item.text, imageCount: item.images.length, score, request: null, response: null, error: null}, s.apiKey)).catch(() => {});
     if (version !== revision || active.get(documentKey) !== request) return {stale: true};
