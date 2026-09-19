@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 
 const source = await readFile(new URL('../extension/content.js', import.meta.url), 'utf8');
+const adapters = await readFile(new URL('../extension/adapters.js', import.meta.url), 'utf8');
 const passage = id => `Passage ${id}: The library opens at nine on weekdays, and books can be renewed at the front desk using a library card.`;
 const deferred = () => {
   let resolve;
@@ -43,10 +44,13 @@ class Element {
   }
   closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector) || null; }
   querySelectorAll(selector) {
+    const descendant = !selector.includes(',') && selector.match(/^(.+)\s+([^ ]+)$/);
+    if (descendant) return this.querySelectorAll(descendant[1]).flatMap(node => node.querySelectorAll(descendant[2]));
     return this.children.flatMap(node => [...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector)]);
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   hasAttribute(key) { return key === 'data-slop-shield' ? !!this.dataset.slopShield : key in this.attrs; }
+  getAttribute(key) { return this.attrs[key] ?? null; }
   setAttribute(key, value) { this.attrs[key] = value; }
   getBoundingClientRect() { return this.rect; }
   append(...nodes) { for (const node of nodes) { node.remove(); node.parentElement = this; this.children.push(node); } }
@@ -58,23 +62,24 @@ class Element {
   addEventListener(type, callback) { this.events[type] = callback; }
 }
 
-async function fixture({nodes = [], cached = new Map(), limit = 120, classify, lookup} = {}) {
+async function fixture({nodes = [], cached = new Map(), limit = 120, classify, lookup,
+  hostname = 'example.com', visionEnabled = true} = {}) {
   const body = new Element('body'); body.root = true; body.append(...nodes);
-  const config = {enabled: true, configured: true, threshold: .85, limit, filterId: 'rule-one'};
-  const timers = new Map(), events = {}, detects = [], lookups = [], requests = [];
-  let timerId = 0, listener, observer;
+  const config = {enabled: true, configured: true, threshold: .85, limit, filterId: 'rule-one', visionEnabled};
+  const timers = new Map(), events = {}, detects = [], detectItems = [], lookups = [], requests = [];
+  let timerId = 0, listener, observer, observerOptions;
   const document = {
     body, hidden: false, querySelectorAll: selector => body.querySelectorAll(selector),
     createElement: tag => new Element(tag), addEventListener: (type, callback) => { events[type] = callback; }
   };
-  vm.runInNewContext(source, {
-    document, innerHeight: 800, innerWidth: 1200,
+  const context = {
+    document, location: {hostname}, URL, innerHeight: 800, innerWidth: 1200,
     getComputedStyle: node => ({display: node.display, visibility: node.visibility, position: node.style.position || 'static'}),
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; }, clearTimeout: id => timers.delete(id),
     addEventListener: (type, callback) => { events[type] = callback; },
     MutationObserver: class {
       constructor(callback) { this.callback = callback; observer = this; }
-      observe() { this.connected = true; }
+      observe(_target, options) { this.connected = true; observerOptions = options; }
       disconnect() { this.connected = false; }
     },
     chrome: {runtime: {
@@ -83,17 +88,22 @@ async function fixture({nodes = [], cached = new Map(), limit = 120, classify, l
         requests.push(message);
         if (message.type === 'CONFIG') return {...config};
         if (message.type === 'CACHE_LOOKUP') {
-          lookups.push([...message.texts]);
-          return lookup ? lookup(message.texts) : {scores: message.texts.map(text => cached.get(text) ?? null)};
+          const items = message.items || message.texts.map(text => ({text, images: []}));
+          const texts = items.map(item => item.text);
+          lookups.push(texts);
+          return lookup ? lookup(texts) : {scores: texts.map(text => cached.get(text) ?? null)};
         }
         if (message.type === 'DETECT') {
-          detects.push(message.text);
-          return classify ? classify(message.text) : {score: .95, source: 'api'};
+          const item = message.item || {text: message.text, images: []};
+          detectItems.push(item); detects.push(item.text);
+          return classify ? classify(item.text, item) : {score: .95, source: 'api'};
         }
         throw new Error('Unexpected message');
       }
     }}
-  });
+  };
+  vm.runInNewContext(adapters, context);
+  vm.runInNewContext(source, context);
   const flush = async () => {
     // setImmediate drains Promise callbacks created by the isolated VM as well.
     for (let i = 0; i < 500; i++) {
@@ -103,10 +113,13 @@ async function fixture({nodes = [], cached = new Map(), limit = 120, classify, l
     }
     throw new Error('Scan did not settle (possible scheduling loop)');
   };
-  const mutate = () => { if (observer?.connected) observer.callback([{type: 'childList', target: body, addedNodes: [body], removedNodes: []}]); };
+  const mutate = (target = body, type = 'childList') => {
+    if (observer?.connected) observer.callback([type === 'childList'
+      ? {type, target, addedNodes: [target], removedNodes: []} : {type, target}]);
+  };
   const message = type => new Promise(resolve => listener({type}, {}, resolve));
   await flush();
-  return {body, config, detects, lookups, requests, flush, mutate, message, events, timers, document};
+  return {body, config, detects, detectItems, lookups, requests, flush, mutate, message, events, timers, document, observerOptions};
 }
 const covered = node => node.children.some(child => child.dataset.slopShield === 'cover');
 
@@ -292,4 +305,89 @@ test('short tweets can match a topic while tiny generic interface labels are ski
   const h = await fixture({nodes: [tweet, label]});
   assert.deepEqual(h.detects, [tweet.text]);
   assert.ok(covered(tweet)); assert.equal(covered(label), false);
+});
+
+test('X adapter classifies and covers the whole article with its text and image', async () => {
+  const article = new Element('article', '', {'data-testid': 'tweet'});
+  const author = new Element('div', 'Ada @ada', {'data-testid': 'User-Name'});
+  const text = new Element('div', 'A photo-only topic', {'data-testid': 'tweetText'});
+  const photo = new Element('div', '', {'data-testid': 'tweetPhoto'});
+  photo.append(new Element('img', '', {src: 'https://pbs.twimg.com/first.jpg'}));
+  article.append(author, text, photo);
+  const h = await fixture({nodes: [article], hostname: 'x.com'});
+  assert.equal(h.detectItems.length, 1);
+  assert.equal(h.detectItems[0].text, 'Platform: X Author: Ada @ada Post: A photo-only topic');
+  assert.deepEqual([...h.detectItems[0].images], ['https://pbs.twimg.com/first.jpg']);
+  assert.equal(covered(article), true);
+  assert.equal(covered(text), false);
+});
+
+test('nested Reddit selectors produce one whole-post evaluation and cover', async () => {
+  const container = new Element('div', '', {'data-testid': 'post-container'});
+  const post = new Element('shreddit-post', '', {
+    'post-title': 'One post', author: 'alice', 'subreddit-prefixed-name': 'r/examples'
+  });
+  container.append(post);
+  const h = await fixture({nodes: [container], hostname: 'reddit.com'});
+  assert.equal(h.detectItems.length, 1);
+  assert.match(h.detectItems[0].text, /Platform: Reddit/);
+  assert.equal(covered(container), true);
+  assert.equal(covered(post), false);
+});
+
+test('long Reddit posts are truncated for classification instead of skipped', async () => {
+  const post = new Element('shreddit-post', '', {'post-title': 'A'.repeat(4500)});
+  const h = await fixture({nodes: [post], hostname: 'reddit.com'});
+  assert.equal(h.detectItems.length, 1);
+  assert.equal(h.detectItems[0].text.length, 4000);
+  assert.equal(covered(post), true);
+});
+
+test('changing only an X image URL invalidates the item and evaluates it again', async () => {
+  const article = new Element('article', '', {'data-testid': 'tweet'});
+  const text = new Element('div', 'Same post text', {'data-testid': 'tweetText'});
+  const photo = new Element('div', '', {'data-testid': 'tweetPhoto'});
+  const image = new Element('img', '', {src: 'https://pbs.twimg.com/first.jpg'});
+  photo.append(image); article.append(text, photo);
+  const h = await fixture({nodes: [article], hostname: 'x.com'});
+  image.attrs.src = 'https://pbs.twimg.com/second.jpg';
+  h.mutate(image, 'attributes'); await h.flush();
+  assert.equal(h.detectItems.length, 2);
+  assert.equal(h.detectItems[0].text, h.detectItems[1].text);
+  assert.deepEqual(h.detectItems.map(item => [...item.images]), [
+    ['https://pbs.twimg.com/first.jpg'], ['https://pbs.twimg.com/second.jpg']
+  ]);
+  assert.equal(covered(article), true);
+});
+
+test('image URL changes do not invalidate text-only page scores', async () => {
+  const article = new Element('article', '', {'data-testid': 'tweet'});
+  const text = new Element('div', 'Same post text', {'data-testid': 'tweetText'});
+  const photo = new Element('div', '', {'data-testid': 'tweetPhoto'});
+  const image = new Element('img', '', {src: 'https://pbs.twimg.com/first.jpg'});
+  photo.append(image); article.append(text, photo);
+  const h = await fixture({nodes: [article], hostname: 'x.com', visionEnabled: false});
+  image.attrs.src = 'https://pbs.twimg.com/second.jpg';
+  h.mutate(image, 'attributes'); await h.flush();
+  assert.equal(h.detectItems.length, 1);
+  assert.deepEqual([...h.detectItems[0].images], []);
+});
+
+test('changing vision availability invalidates page-memory media scores', async () => {
+  const article = new Element('article', '', {'data-testid': 'tweet'});
+  const text = new Element('div', 'Same post text', {'data-testid': 'tweetText'});
+  const photo = new Element('div', '', {'data-testid': 'tweetPhoto'});
+  photo.append(new Element('img', '', {src: 'https://pbs.twimg.com/first.jpg'}));
+  article.append(text, photo);
+  const h = await fixture({nodes: [article], hostname: 'x.com'});
+  assert.equal(h.detectItems.length, 1);
+  h.config.visionEnabled = false;
+  await h.message('CONFIG_CHANGED'); await h.flush();
+  assert.equal(h.detectItems.length, 2);
+});
+
+test('observes media source changes', async () => {
+  const h = await fixture({hostname: 'x.com'});
+  assert.ok(h.observerOptions.attributeFilter.includes('src'));
+  assert.ok(h.observerOptions.attributeFilter.includes('alt'));
 });

@@ -4,14 +4,15 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 
 class Control {
-  constructor() { this.value = ''; this.textContent = ''; this.disabled = false; this.hidden = false; this.events = {}; this.children = []; this.attrs = {}; this.type = 'password'; this.classList = {toggle() {}}; }
+  constructor() { this.value = ''; this.textContent = ''; this.checked = false; this.disabled = false; this.hidden = false; this.events = {}; this.children = []; this.attrs = {}; this.type = 'password'; this.classList = {toggle() {}}; }
   addEventListener(type, fn) { this.events[type] = fn; }
   setAttribute(key, value) { this.attrs[key] = value; }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
 }
 const initial = {configured: true, openaiConfigured: true, filterReady: true, instruction: 'No travel',
-  filterSummary: 'Hide travel content', filterId: 'one', threshold: .85, sites: ['https://example.com']};
+  filterSummary: 'Hide travel content', filterId: 'one', imageDescriptions: false,
+  threshold: .85, sites: ['https://example.com']};
 async function fixture(name = 'popup', overrides = {}) {
   const [html, source] = await Promise.all(['html', 'js'].map(ext => readFile(new URL(`../extension/${name}.${ext}`, import.meta.url), 'utf8')));
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
@@ -32,6 +33,7 @@ async function fixture(name = 'popup', overrides = {}) {
         }
         if (m.type === 'SAVE_SETTINGS') {
           settings.threshold = m.threshold;
+          if (m.imageDescriptions !== undefined) settings.imageDescriptions = m.imageDescriptions;
           if (m.apiKey !== undefined) settings.configured = !!m.apiKey;
           if (m.openaiApiKey !== undefined) settings.openaiConfigured = !!m.openaiApiKey;
         }
@@ -97,13 +99,15 @@ test('typing while a save is pending does not lose the newer draft or send a dup
 test('settings submits keys only when entered, preserves saved keys on blank fields, and removes explicitly', async () => {
   const h = await fixture('options'), c = h.controls;
   const submit = () => c.form.events.submit({preventDefault() {}});
+  c['image-descriptions'].checked = true;
   c['openai-key'].value = 'example-openai-key'; c.key.value = 'example-jev-key';
   await submit();
   assert.deepEqual(h.requests.find(m => m.type === 'SAVE_SETTINGS'), {type: 'SAVE_SETTINGS', threshold: .85,
-    apiKey: 'example-jev-key', openaiApiKey: 'example-openai-key'});
+    imageDescriptions: true, apiKey: 'example-jev-key', openaiApiKey: 'example-openai-key'});
   assert.equal(c.key.value, ''); assert.equal(c['openai-key'].value, '');
   await submit();
-  assert.deepEqual(h.requests.filter(m => m.type === 'SAVE_SETTINGS').at(-1), {type: 'SAVE_SETTINGS', threshold: .85});
+  assert.deepEqual(h.requests.filter(m => m.type === 'SAVE_SETTINGS').at(-1),
+    {type: 'SAVE_SETTINGS', threshold: .85, imageDescriptions: true});
   await c['remove-openai-key'].events.click();
   assert.equal(h.requests.filter(m => m.type === 'SAVE_SETTINGS').at(-1).openaiApiKey, '');
   assert.equal(c.test.disabled, false, 'existing compiled filter still supports Jev testing');

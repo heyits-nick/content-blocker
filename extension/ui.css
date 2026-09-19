@@ -20,3 +20,4 @@
 .site-card .stats strong{font-size:24px}
 .settings .remove-key{display:block;margin:-7px 0 22px}
 .settings .key-row+.field-help{margin-bottom:11px}
+.media-option{display:flex;align-items:center;gap:9px;margin-top:14px}.media-option input{accent-color:var(--green)}

@@ -1,9 +1,10 @@
 import {detect, buildRequest, normalizePassage, normalizeQuestion, MODEL} from './jev.js';
-import {compileInstruction, normalizeInstruction} from './rule-compiler.js';
+import {compileInstruction, normalizeInstruction, RULE_VERSION} from './rule-compiler.js';
+import {describeImages, VISION_MODEL, VISION_PIPELINE_VERSION} from './vision.js';
 import {ScoreCache} from './score-cache.js';
 import {RequestLog, redact, responsePreview} from './request-log.js';
 
-const defaults = {apiKey: '', openaiApiKey: '', filter: null, threshold: 0.85, sites: []};
+const defaults = {apiKey: '', openaiApiKey: '', imageDescriptions: false, filter: null, threshold: 0.85, sites: []};
 const ready = chrome.storage.local.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'});
 const sessionReady = chrome.storage.session.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'});
 const log = new RequestLog({
@@ -17,6 +18,7 @@ const cache = new ScoreCache({
 const network = new Map();
 const active = new Map();
 const quotas = new Map();
+const CONTENT_SCRIPTS = ['adapters.js', 'content.js'];
 let revision = 0;
 let instructionRevision = 0, compiler = null, settingsWrites = Promise.resolve();
 const read = async () => {
@@ -32,16 +34,49 @@ const read = async () => {
   return s;
 };
 const publicSettings = s => ({configured: !!s.apiKey, openaiConfigured: !!s.openaiApiKey,
+  imageDescriptions: s.imageDescriptions === true,
   filterReady: !!s.filter, instruction: s.filter?.instruction || '', filterSummary: s.filter?.summary || '',
   filterId: s.filter?.id || null, threshold: s.threshold, sites: s.sites});
 const publicConfig = (s, origin) => ({configured: !!s.apiKey && !!s.filter, threshold: s.threshold,
-  enabled: s.sites.includes(origin), filterId: s.filter?.id || null, limit: 120});
+  enabled: s.sites.includes(origin), filterId: s.filter?.id || null,
+  visionEnabled: !!s.openaiApiKey && s.imageDescriptions === true, limit: 120});
 const originOf = (url) => { try { const u = new URL(url); return /^https?:$/.test(u.protocol) ? u.origin : null; } catch { return null; } };
 const trusted = (sender) => sender.id === chrome.runtime.id && sender.url?.startsWith(chrome.runtime.getURL(''));
 const pattern = (origin) => { const u = new URL(origin); return `${u.protocol}//${u.hostname}/*`; };
 const hash = async (text) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))), x => x.toString(16).padStart(2, '0')).join('');
-// Share the exact fingerprint between bulk probes and individual evaluations.
-const passageKey = (text, question) => hash(JSON.stringify(buildRequest(text, question)));
+const normalizeImages = value => {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 4) throw new Error('Invalid post images.');
+  const images = [];
+  for (const raw of value) {
+    if (typeof raw !== 'string' || raw.length > 4096) throw new Error('Invalid post image URL.');
+    let url;
+    try { url = new URL(raw); } catch { throw new Error('Invalid post image URL.'); }
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Invalid post image URL.');
+    if (!images.includes(url.href)) images.push(url.href);
+  }
+  return images;
+};
+const normalizeItem = value => {
+  if (typeof value === 'string') return {text: normalizePassage(value), images: []};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid post.');
+  return {text: normalizePassage(value.text), images: normalizeImages(value.images)};
+};
+const messageItems = message => {
+  if (Array.isArray(message.items)) return message.items.map(normalizeItem);
+  if (Array.isArray(message.texts)) return message.texts.map(normalizeItem);
+  throw new Error('Invalid cache lookup.');
+};
+// Text-only requests keep their original fingerprints. Media requests include
+// the visual model and URLs so changing either cannot reuse an older verdict.
+const passageKey = (item, question, useVision) => useVision
+  ? hash(JSON.stringify({model: MODEL, visionModel: VISION_MODEL, visionPipeline: VISION_PIPELINE_VERSION, item, question}))
+  : hash(JSON.stringify(buildRequest(item.text, question)));
+const passageWithVision = (text, description) => {
+  const visual = description.replace(/\s+/g, ' ').trim().slice(0, 1200);
+  const suffix = ` Visual description: ${visual}`;
+  return normalizePassage(`${text.slice(0, 4000 - suffix.length)}${suffix}`);
+};
 
 async function lookupScores(message, sender) {
   const version = revision;
@@ -51,9 +86,10 @@ async function lookupScores(message, sender) {
   if (!sender.tab || !origin || !s.sites.includes(origin)) throw new Error('Filtering is off for this site.');
   if (!s.apiKey) throw new Error('Add your TypeSafe API key in Settings.');
   if (!s.filter || message.filterId !== s.filter.id) return {stale: true};
-  if (!Array.isArray(message.texts) || message.texts.length > 64) throw new Error('Invalid cache lookup.');
-  const texts = message.texts.map(normalizePassage);
-  const keys = await Promise.all(texts.map(text => passageKey(text, s.filter.question)));
+  const items = messageItems(message);
+  if (items.length > 64) throw new Error('Invalid cache lookup.');
+  const keys = await Promise.all(items.map(item => passageKey(item, s.filter.question,
+    s.imageDescriptions === true && !!s.openaiApiKey && item.images.length > 0)));
   const scores = await cache.getMany(keys);
   if (version !== revision) return {stale: true};
   return {scores};
@@ -90,10 +126,11 @@ async function reconcile(s) {
     const match = pattern(origin);
     if (await chrome.permissions.contains({origins: [match]})) wanted.set(`slop-${(await hash(match)).slice(0, 20)}`, match);
   }
-  const remove = current.filter(x => x.id.startsWith('slop-') && !wanted.has(x.id)).map(x => x.id);
+  const remove = current.filter(x => x.id.startsWith('slop-') &&
+    (!wanted.has(x.id) || JSON.stringify(x.js) !== JSON.stringify(CONTENT_SCRIPTS))).map(x => x.id);
   if (remove.length) await chrome.scripting.unregisterContentScripts({ids: remove});
-  const add = [...wanted].filter(([id]) => !current.some(x => x.id === id));
-  if (add.length) await chrome.scripting.registerContentScripts(add.map(([id, match]) => ({id, matches: [match], js: ['content.js'], runAt: 'document_idle', allFrames: false, persistAcrossSessions: true})));
+  const add = [...wanted].filter(([id]) => !current.some(x => x.id === id && !remove.includes(id)));
+  if (add.length) await chrome.scripting.registerContentScripts(add.map(([id, match]) => ({id, matches: [match], js: CONTENT_SCRIPTS, runAt: 'document_idle', allFrames: false, persistAcrossSessions: true})));
 }
 
 async function changed() {
@@ -137,14 +174,15 @@ async function saveInstruction(message) {
       await persistSettings({filter: null}, current);
       return {ok: true, instruction: '', filterSummary: '', filterId: null};
     }
-    if (s.filter?.instruction === instruction) return {ok: true, instruction,
+    if (s.filter?.instruction === instruction && s.filter.version === RULE_VERSION) return {ok: true, instruction,
       filterSummary: s.filter.summary, filterId: s.filter.id};
     if (!s.openaiApiKey) throw new Error('Add your OpenAI API key in Settings to save an instruction.');
     timer = setTimeout(() => controller.abort(), 25000);
     const compiled = await compileInstruction(instruction, s.openaiApiKey, controller.signal);
     current();
     const question = normalizeQuestion(compiled.question);
-    const filter = {...compiled, question, id: await hash(JSON.stringify({model: MODEL, instruction, question}))};
+    const filter = {...compiled, question,
+      id: await hash(JSON.stringify({model: MODEL, ruleVersion: RULE_VERSION, instruction, question}))};
     await persistSettings({filter}, current);
     return {ok: true, instruction, filterSummary: filter.summary, filterId: filter.id};
   } catch (error) {
@@ -167,19 +205,23 @@ async function classify(message, sender) {
   if (!sender.tab || !origin || !s.sites.includes(origin)) throw new Error('Filtering is off for this site.');
   if (!s.apiKey) throw new Error('Add your TypeSafe API key in Settings.');
   if (!s.filter || message.filterId !== s.filter.id) return {stale: true};
-  const text = normalizePassage(message.text);
+  const item = normalizeItem(message.item ?? message.text);
+  const useVision = s.imageDescriptions === true && !!s.openaiApiKey && item.images.length > 0;
   const documentKey = `${sender.tab.id}:${sender.documentId || sender.url}`;
   if (active.has(documentKey)) throw new Error('A scan is already running.');
   const request = {};
   active.set(documentKey, request);
   try {
-    // Including the complete request makes model/rubric changes invalidate old scores.
-    // Origins, DOM IDs and thresholds do not affect classification or the cache key.
-    const key = await passageKey(text, s.filter.question);
+    // Model, pipeline, content, and rubric changes invalidate media scores.
+    // Origins, DOM IDs and thresholds do not affect classification or cache keys.
+    const key = await passageKey(item, s.filter.question, useVision);
+    request.key = key;
+    const stillRequested = () => active.get(documentKey) === request ||
+      [...active.values()].some(candidate => candidate.key === key);
     let source;
     const startedAt = Date.now();
     const score = await cache.getOrCompute(key, async () => {
-      if (version !== revision || active.get(documentKey) !== request) throw new Error('Scan cancelled.');
+      if (version !== revision || !stillRequested()) throw new Error('Scan cancelled.');
       if (network.size >= 4) throw new Error('Other tabs are scanning. Try again shortly.');
       const quota = quotas.get(documentKey) || {count: 0, since: Date.now()};
       if (Date.now() - quota.since > 3600000) { quota.count = 0; quota.since = Date.now(); }
@@ -188,15 +230,21 @@ async function classify(message, sender) {
       quotas.set(documentKey, quota);
       if (quotas.size > 500) quotas.delete(quotas.keys().next().value);
       const controller = new AbortController();
+      request.controller = controller;
       network.set(key, controller);
       const timer = setTimeout(() => controller.abort(), 20000);
       try {
-        const result = await loggedDetect(text, s.filter.question, s.apiKey, controller.signal, {origin, passageHash: key});
-        if (controller.signal.aborted || version !== revision) throw new Error('Scan cancelled.');
+        const description = useVision ? await describeImages(item.images, s.openaiApiKey, controller.signal) : '';
+        if (controller.signal.aborted || version !== revision || !stillRequested()) throw new Error('Scan cancelled.');
+        const passage = description ? passageWithVision(item.text, description) : item.text;
+        const result = await loggedDetect(passage, s.filter.question, s.apiKey, controller.signal,
+          {origin, passageHash: key, imageCount: item.images.length, visionUsed: !!description});
+        if (controller.signal.aborted || version !== revision || !stillRequested()) throw new Error('Scan cancelled.');
         return result;
       } finally { clearTimeout(timer); network.delete(key); }
     }, value => {source = value;});
-    if (source !== 'api') await log.start(redact({kind: source, state: 'success', startedAt, durationMs: Date.now() - startedAt, origin, passageHash: key, passage: text, score, request: null, response: null, error: null}, s.apiKey)).catch(() => {});
+    if (version !== revision || active.get(documentKey) !== request) return {stale: true};
+    if (source !== 'api') await log.start(redact({kind: source, state: 'success', startedAt, durationMs: Date.now() - startedAt, origin, passageHash: key, passage: item.text, imageCount: item.images.length, score, request: null, response: null, error: null}, s.apiKey)).catch(() => {});
     if (version !== revision || active.get(documentKey) !== request) return {stale: true};
     return {score, source};
   } catch (error) {
@@ -222,6 +270,10 @@ async function handle(m, sender) {
   if (m.type === 'SAVE_SETTINGS') {
     if (!Number.isFinite(m.threshold) || m.threshold < 0.5 || m.threshold > 0.99) throw new Error('Choose a threshold between 50 and 99.');
     const update = {threshold: m.threshold};
+    if (m.imageDescriptions !== undefined) {
+      if (typeof m.imageDescriptions !== 'boolean') throw new Error('Invalid image description setting.');
+      update.imageDescriptions = m.imageDescriptions;
+    }
     for (const key of ['apiKey', 'openaiApiKey']) {
       if (m[key] === undefined) continue;
       if (typeof m[key] !== 'string' || m[key].length > 1024 || /\s/.test(m[key])) throw new Error('Enter a valid API key without whitespace.');
@@ -241,7 +293,7 @@ async function handle(m, sender) {
     await persistSettings({sites});
     if (m.enabled && Number.isInteger(m.tabId)) {
       const tab = await chrome.tabs.get(m.tabId);
-      if (originOf(tab.url) === origin) await chrome.scripting.executeScript({target: {tabId: m.tabId}, files: ['content.js']});
+      if (originOf(tab.url) === origin) await chrome.scripting.executeScript({target: {tabId: m.tabId}, files: CONTENT_SCRIPTS});
     }
     return {ok: true};
   }
@@ -267,7 +319,11 @@ chrome.permissions.onRemoved.addListener(() => (async () => {
   await changed();
 })().catch(() => {}));
 chrome.tabs.onRemoved.addListener(id => {
-  // A shared request can still serve another tab and populate the cache.
-  for (const key of active.keys()) if (key.startsWith(`${id}:`)) active.delete(key);
+  const removed = [];
+  for (const [documentKey, request] of active) if (documentKey.startsWith(`${id}:`)) {
+    removed.push(request); active.delete(documentKey);
+  }
+  for (const request of removed) if (request.key &&
+      ![...active.values()].some(candidate => candidate.key === request.key)) network.get(request.key)?.abort();
   for (const key of quotas.keys()) if (key.startsWith(`${id}:`)) quotas.delete(key);
 });

@@ -2,12 +2,13 @@ const $ = id => document.getElementById(id);
 const send = async m => { const r = await chrome.runtime.sendMessage(m); if (r.error) throw new Error(r.error); return r; };
 let saved, busy = false;
 function message(text, error = false) { $('message').textContent = text; $('message').classList.toggle('error', error); }
-function setBusy(value) { busy = value; $('save').disabled = value; $('test').disabled = value || !saved?.configured || !saved?.filterReady; $('remove-key').disabled = $('remove-openai-key').disabled = value; }
+function setBusy(value) { busy = value; $('save').disabled = value; $('test').disabled = value || !saved?.configured || !saved?.filterReady; $('remove-key').disabled = $('remove-openai-key').disabled = $('image-descriptions').disabled = value; }
 async function load() {
   const s = await send({type: 'GET_SETTINGS'}); saved = s;
   $('threshold').value = Math.round(s.threshold * 100); $('value').value = $('threshold').value;
   $('key').placeholder = s.configured ? 'Key saved · leave blank to keep it' : 'Paste your TypeSafe API key';
   $('openai-key').placeholder = s.openaiConfigured ? 'Key saved · leave blank to keep it' : 'Paste your OpenAI API key';
+  $('image-descriptions').checked = s.imageDescriptions === true;
   $('remove-key').hidden = !s.configured; $('remove-openai-key').hidden = !s.openaiConfigured;
   $('test').disabled = busy || !s.configured || !s.filterReady;
   $('readiness').textContent = !s.openaiConfigured && !s.filterReady ? 'Add an OpenAI key and save a filter in the popup to get started.' : !s.filterReady ? 'Save a filter in the popup before enabling a site or testing Jev.' : !s.configured ? 'Add a TypeSafe key to check your saved filter on enabled sites.' : 'Ready to filter on enabled sites.';
@@ -27,7 +28,9 @@ $('form').addEventListener('submit', async event => {
   event.preventDefault(); if (busy) return; setBusy(true); message('Saving settings…');
   try {
     const key = $('key').value.trim(), openaiKey = $('openai-key').value.trim();
-    await send({type: 'SAVE_SETTINGS', threshold: Number($('threshold').value) / 100, ...(key ? {apiKey: key} : {}), ...(openaiKey ? {openaiApiKey: openaiKey} : {})});
+    await send({type: 'SAVE_SETTINGS', threshold: Number($('threshold').value) / 100,
+      imageDescriptions: $('image-descriptions').checked,
+      ...(key ? {apiKey: key} : {}), ...(openaiKey ? {openaiApiKey: openaiKey} : {})});
     $('key').value = $('openai-key').value = ''; await load(); message('Settings saved. Write or update your filter in the popup.');
   } catch (e) { message(e.message, true); } finally { setBusy(false); }
 });

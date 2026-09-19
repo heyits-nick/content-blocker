@@ -1,30 +1,47 @@
 (() => {
   if (globalThis.__slopShield) return;
   globalThis.__slopShield = true;
-  const SELECTOR = 'p, li, blockquote, [data-testid="tweetText"], [data-ad-preview="message"], .md > div, div[dir="auto"]';
+  const adapter = globalThis.__contentBlockerAdapters?.forHost(globalThis.location?.hostname || '');
+  const SELECTOR = adapter?.selector || 'p, li, blockquote, [data-testid="tweetText"], [data-ad-preview="message"], .md > div, div[dir="auto"]';
   const EXCLUDE = 'nav, header, footer, aside, form, input, textarea, select, button, pre, code, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="dialog"], [aria-hidden="true"], [hidden], [data-slop-shield]';
   const MAX = 10000;
-  let config = {enabled: false, configured: false, threshold: .85, limit: 120, filterId: null};
+  let config = {enabled: false, configured: false, threshold: .85, limit: 120, filterId: null, visionEnabled: false};
   let epoch = 0, configRequest = 0, busy = false, lookupBusy = false, error = '', timer, observer, paused = false, checked = 0, evaluated = 0;
   const records = new Map(), scores = new Map(), probed = new Map(), pending = new Map();
   const lookupPending = new Map(), lookupQueue = new Set(), checkedTexts = new Map();
   const send = async m => { const r = await chrome.runtime.sendMessage(m); if (r?.error) throw new Error(r.error); return r; };
   const textOf = node => (node.innerText || '').replace(/\s+/g, ' ').trim();
+  const itemOf = node => {
+    const item = adapter ? adapter.extract(node) : {text: textOf(node), images: []};
+    if (!item || typeof item.text !== 'string' || !Array.isArray(item.images)) return null;
+    const normalized = item.text.replace(/\s+/g, ' ').trim();
+    const text = adapter ? normalized.slice(0, 4000) : normalized;
+    const images = config.visionEnabled
+      ? [...new Set(item.images.filter(url => typeof url === 'string'))].slice(0, 4)
+      : [];
+    return {text, images};
+  };
+  const keyOf = item => JSON.stringify(item);
   const remember = (map, key, value) => {
     map.delete(key); map.set(key, value);
     if (map.size > MAX) map.delete(map.keys().next().value);
   };
   const active = () => config.enabled && config.configured && !paused;
   const eligible = node => {
-    if (!node.isConnected || node.closest(EXCLUDE) || node.closest('a, button, [role="button"]') ||
-        node.querySelector('input, textarea, [contenteditable]:not([contenteditable="false"]), img, video, iframe')) return false;
+    if (!node.isConnected || node.closest(EXCLUDE)) return false;
+    if (!adapter && (node.closest('a, button, [role="button"]') ||
+        node.querySelector('input, textarea, [contenteditable]:not([contenteditable="false"]), img, video, iframe'))) return false;
     if (['hidden', 'collapse'].includes(getComputedStyle(node).visibility)) return false;
     for (let p = node; p && p.nodeType === 1; p = p.parentElement)
       if (getComputedStyle(p).display === 'none') return false;
     const r = node.getBoundingClientRect();
     return r.width > 30 && r.height > 12;
   };
-  const valid = (node, text) => eligible(node) && textOf(node) === text;
+  const valid = (node, key) => {
+    if (!eligible(node)) return false;
+    const item = itemOf(node);
+    return !!item && keyOf(item) === key;
+  };
   const distance = node => {
     const r = node.getBoundingClientRect();
     return Math.max(0, r.top - innerHeight, -r.bottom) + Math.max(0, r.left - innerWidth, -r.right);
@@ -32,9 +49,9 @@
   const status = () => ({enabled: config.enabled, configured: config.configured, busy, error, paused, checked,
     evaluated, covered: [...records.values()].filter(r => r.host && r.node.isConnected).length,
     limit: evaluated >= config.limit});
-  const markChecked = text => {
-    if (!checkedTexts.has(text)) checked++;
-    remember(checkedTexts, text, true);
+  const markChecked = key => {
+    if (!checkedTexts.has(key)) checked++;
+    remember(checkedTexts, key, true);
   };
 
   function uncover(record) {
@@ -46,7 +63,7 @@
     record.position = null;
   }
   function cover(record) {
-    if (record.host || record.revealed || record.score < config.threshold || !active() || !valid(record.node, record.text)) return;
+    if (record.host || record.revealed || record.score < config.threshold || !active() || !valid(record.node, record.key)) return;
     const node = record.node;
     if (getComputedStyle(node).position === 'static') {
       record.position = {value: node.style.getPropertyValue('position'), priority: node.style.getPropertyPriority('position')};
@@ -73,20 +90,20 @@
   }
   function clean() {
     for (const [node, record] of records) {
-      if (!valid(node, record.text)) { uncover(record); records.delete(node); }
+      if (!valid(node, record.key)) { uncover(record); records.delete(node); }
       else if (record.host && record.host.parentElement !== node) {
         record.host = null; cover(record);
       }
     }
   }
-  function apply(node, text, score) {
-    if (!active() || !valid(node, text)) return;
+  function apply(node, key, item, score) {
+    if (!active() || !valid(node, key)) return;
     let record = records.get(node);
-    if (record?.text === text) return;
+    if (record?.key === key) return;
     if (record) uncover(record);
-    record = {node, text, score, revealed: false, host: null, position: null};
+    record = {node, key, item, score, revealed: false, host: null, position: null};
     records.set(node, record);
-    markChecked(text);
+    markChecked(key);
     cover(record);
   }
   function discover() {
@@ -95,21 +112,25 @@
     // is exhausted. Feed nodes are temporary; the text score cache is not.
     clean(); pending.clear(); lookupQueue.clear();
     for (const node of document.querySelectorAll(SELECTOR)) {
-      if (node.closest('[data-testid="tweetText"]') && !node.matches('[data-testid="tweetText"]')) continue;
-      if (node.querySelector(SELECTOR) && !node.matches('[data-testid="tweetText"]')) continue;
+      if (adapter && node.parentElement?.closest(SELECTOR)) continue;
+      if (!adapter && node.closest('[data-testid="tweetText"]') && !node.matches('[data-testid="tweetText"]')) continue;
+      if (!adapter && node.querySelector(SELECTOR) && !node.matches('[data-testid="tweetText"]')) continue;
       if (!eligible(node)) continue;
-      const text = textOf(node);
+      const item = itemOf(node);
+      if (!item) continue;
+      const {text} = item;
       // Topic preferences can match short tweets; generic page fragments still
       // need enough text to avoid spending requests on tiny interface labels.
-      if (text.length < (node.matches('[data-testid="tweetText"]') ? 1 : 20) || text.length > 4000) continue;
-      if (records.get(node)?.text === text) continue;
-      if (scores.has(text)) {
-        const score = scores.get(text);
-        remember(scores, text, score);
-        apply(node, text, score); continue;
+      if (text.length < (adapter || node.matches('[data-testid="tweetText"]') ? 1 : 20) || text.length > 4000) continue;
+      const key = keyOf(item);
+      if (records.get(node)?.key === key) continue;
+      if (scores.has(key)) {
+        const score = scores.get(key);
+        remember(scores, key, score);
+        apply(node, key, item, score); continue;
       }
-      if ((!pending.has(text) && pending.size < MAX) || (pending.has(text) && distance(node) < distance(pending.get(text)))) pending.set(text, node);
-      if (pending.has(text) && !probed.has(text) && !lookupPending.has(text) && lookupQueue.size < MAX) lookupQueue.add(text);
+      if ((!pending.has(key) && pending.size < MAX) || (pending.has(key) && distance(node) < distance(pending.get(key).node))) pending.set(key, {node, item});
+      if (pending.has(key) && !probed.has(key) && !lookupPending.has(key) && lookupQueue.size < MAX) lookupQueue.add(key);
     }
     // A miss belongs to the mounted page, not the lifetime of a text passage.
     // Reinserted passages can have gained a persistent score in another tab.
@@ -119,46 +140,46 @@
   function flushLookup() {
     if (lookupBusy || !active() || !lookupQueue.size) return;
     lookupBusy = true;
-    const texts = [...lookupQueue].sort((a, b) => distance(pending.get(a)) - distance(pending.get(b))).slice(0, 64);
+    const keys = [...lookupQueue].sort((a, b) => distance(pending.get(a).node) - distance(pending.get(b).node)).slice(0, 64);
     const version = epoch;
-    for (const text of texts) { lookupQueue.delete(text); lookupPending.set(text, version); }
-    send({type: 'CACHE_LOOKUP', texts, filterId: config.filterId}).then(async response => {
+    for (const key of keys) { lookupQueue.delete(key); lookupPending.set(key, version); }
+    send({type: 'CACHE_LOOKUP', items: keys.map(key => pending.get(key).item), filterId: config.filterId}).then(async response => {
       if (version !== epoch || !active()) return;
       if (response?.stale) { await configure(); return; }
       const values = response?.scores;
-      if (!Array.isArray(values) || values.length !== texts.length) {
-        texts.forEach(text => remember(probed, text, true));
+      if (!Array.isArray(values) || values.length !== keys.length) {
+        keys.forEach(key => remember(probed, key, true));
         return;
       }
-      texts.forEach((text, i) => {
-        remember(probed, text, true);
+      keys.forEach((key, i) => {
+        remember(probed, key, true);
         if (Number.isFinite(values[i]) && values[i] >= 0 && values[i] <= 1) {
-          remember(scores, text, values[i]); markChecked(text);
+          remember(scores, key, values[i]); markChecked(key);
         }
       });
     }).catch(() => {
-      if (version === epoch) texts.forEach(text => remember(probed, text, true));
+      if (version === epoch) keys.forEach(key => remember(probed, key, true));
     }).finally(() => {
-      texts.forEach(text => { if (lookupPending.get(text) === version) lookupPending.delete(text); });
+      keys.forEach(key => { if (lookupPending.get(key) === version) lookupPending.delete(key); });
       lookupBusy = false;
       schedule();
     });
   }
   async function detect() {
     if (busy || !active() || error || document.hidden || evaluated >= config.limit) return;
-    const choices = [...pending].filter(([text, node]) => probed.has(text) && !lookupPending.has(text) && !scores.has(text) && valid(node, text));
+    const choices = [...pending].filter(([key, candidate]) => probed.has(key) && !lookupPending.has(key) && !scores.has(key) && valid(candidate.node, key));
     if (!choices.length) return;
-    choices.sort((a, b) => distance(a[1]) - distance(b[1]));
-    const [text] = choices[0];
+    choices.sort((a, b) => distance(a[1].node) - distance(b[1].node));
+    const [key, candidate] = choices[0];
     busy = true;
     const version = epoch;
     try {
-      const response = await send({type: 'DETECT', text, filterId: config.filterId});
+      const response = await send({type: 'DETECT', item: candidate.item, filterId: config.filterId});
       if (version !== epoch || !active()) return;
       if (response?.stale) { await configure(); return; }
       if (!Number.isFinite(response?.score) || response.score < 0 || response.score > 1) throw new Error('Invalid score from Jev.');
-      remember(scores, text, response.score);
-      markChecked(text);
+      remember(scores, key, response.score);
+      markChecked(key);
       if (response.source === 'api') evaluated++;
     } catch (e) { if (version === epoch) error = e.message || 'Unable to reach Jev.'; }
     finally { busy = false; schedule(); }
@@ -179,8 +200,9 @@
     try {
       const next = await send({type: 'CONFIG'});
       if (request !== configRequest) return;
-      if (next.filterId !== config.filterId) {
-        // Scores/reveal decisions are meaningful only under the same rule.
+      if (next.filterId !== config.filterId || next.visionEnabled !== config.visionEnabled) {
+        // Scores/reveal decisions are meaningful only under the same rule and
+        // the same text-only or media-aware classification pipeline.
         // The persistent worker cache keeps older rule scores separately.
         reset(); scores.clear();
       }
@@ -194,7 +216,9 @@
         if (relevant) schedule();
       });
       observer.observe(document.body, {subtree: true, childList: true, characterData: true,
-        attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'class', 'style', 'contenteditable', 'role', 'data-testid', 'dir']});
+        attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'class', 'style', 'contenteditable', 'role',
+          'data-testid', 'dir', 'src', 'srcset', 'alt', 'poster', 'content-href', 'post-title', 'author',
+          'subreddit-prefixed-name', 'subreddit-name']});
       schedule();
     } catch (e) { if (request === configRequest) error = e.message; }
   }
