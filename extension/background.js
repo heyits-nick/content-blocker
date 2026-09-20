@@ -116,11 +116,16 @@ async function lookupScores(message, sender) {
   if (!s.filter || message.filterId !== s.filter.id) return {stale: true};
   const items = messageItems(message);
   if (items.length > 64) throw new Error('Invalid cache lookup.');
-  const keys = await Promise.all(items.map(item => passageKey(item, s.filter.question,
-    s.imageDescriptions === true && !!s.openaiApiKey && item.images.length > 0)));
-  const scores = await cache.getMany(keys);
+  const keys = await Promise.all(items.map(item => passageKey(item, s.filter.question, false)));
+  const textScores = await cache.getMany(keys);
+  const media = items.map(item => s.imageDescriptions === true && !!s.openaiApiKey && item.images.length > 0);
+  const mediaKeys = await Promise.all(items.map((item, i) => media[i]
+    ? passageKey(item, s.filter.question, true) : keys[i]));
+  const mediaScores = await cache.getMany(mediaKeys);
+  const scores = textScores.map((score, i) => score === null ? null :
+    !media[i] || score >= s.threshold ? score : mediaScores[i]);
   if (version !== revision) return {stale: true};
-  return {scores};
+  return media.some(Boolean) ? {scores, textScores} : {scores};
 }
 
 // Log-storage failures must not fail classification.
@@ -239,10 +244,21 @@ async function classify(message, sender) {
   if (!s.apiKey) throw new Error('Add your TypeSafe API key in Settings.');
   if (!s.filter || message.filterId !== s.filter.id) return {stale: true};
   const item = normalizeItem(message.item ?? message.text);
-  const useVision = s.imageDescriptions === true && !!s.openaiApiKey && item.images.length > 0;
+  const stage = message.type === 'DETECT_IMAGES' ? 'images' : 'text';
+  const hasVision = s.imageDescriptions === true && !!s.openaiApiKey && item.images.length > 0;
+  const useVision = stage === 'images' && hasVision;
+  // Only a real, cached Jev text decision can authorize sending these images.
+  // Never accept a caller-supplied score as the gate.
+  if (stage === 'images') {
+    const textKey = await passageKey(item, s.filter.question, false);
+    const [textScore] = await cache.getMany([textKey]);
+    if (version !== revision) return {stale: true};
+    if (textScore === null) return {needsText: true};
+    if (!hasVision || textScore >= s.threshold) return {score: textScore, source: 'cache'};
+  }
   const documentKey = `${sender.tab.id}:${sender.documentId || sender.url}`;
-  if ([...active].filter(request => request.documentKey === documentKey).length >= 4) return {retryAfterMs: 500};
-  const request = {documentKey};
+  if ([...active].filter(request => request.documentKey === documentKey && request.stage === stage).length >= 4) return {retryAfterMs: 500};
+  const request = {documentKey, stage};
   active.add(request);
   try {
     // Model, pipeline, content, and rubric changes invalidate media scores.
@@ -252,12 +268,13 @@ async function classify(message, sender) {
       [...active].some(candidate => candidate.key === currentKey);
     let source;
     const startedAt = Date.now();
-    let visionDurationMs = 0, visionSource = 'none';
+    let visionDurationMs = 0, visionSource = 'none', visionFallback = false;
     const evaluate = (currentKey, withVision) => {
       request.key = currentKey;
       return cache.getOrCompute(currentKey, async () => {
         if (version !== revision || !stillRequested(currentKey)) throw new Error('Scan cancelled.');
-        if (network.size >= 4) throw Object.assign(new Error('Scanner busy.'), {name: 'ScanBusyError'});
+        if ([...network.values()].filter(controller => controller.stage === stage).length >= 4)
+          throw Object.assign(new Error('Scanner busy.'), {name: 'ScanBusyError'});
         const quota = quotas.get(documentKey) || {count: 0, since: Date.now()};
         if (Date.now() - quota.since > 3600000) { quota.count = 0; quota.since = Date.now(); }
         if (quota.count >= 360) throw new Error('Hourly scan limit reached for this page.');
@@ -265,6 +282,7 @@ async function classify(message, sender) {
         quotas.set(documentKey, quota);
         if (quotas.size > 500) quotas.delete(quotas.keys().next().value);
         const controller = new AbortController();
+        controller.stage = stage;
         request.controller = controller;
         network.set(currentKey, controller);
         const timer = setTimeout(() => controller.abort(), 20000);
@@ -280,7 +298,7 @@ async function classify(message, sender) {
           if (controller.signal.aborted || version !== revision || !stillRequested(currentKey)) throw new Error('Scan cancelled.');
           const passage = description ? passageWithVision(item.text, description) : item.text;
           const result = await loggedDetect(passage, s.filter.question, s.apiKey, controller.signal,
-            {origin, passageHash: currentKey, imageCount: item.images.length, visionUsed: !!description,
+            {origin, stage, passageHash: currentKey, imageCount: item.images.length, visionUsed: !!description,
               visionFallback: useVision && !withVision, visionModel: useVision ? VISION_MODEL : null,
               visionSource: useVision && !withVision ? 'fallback' : visionSource,
               visionDurationMs, pipelineStartedAt: startedAt});
@@ -293,13 +311,14 @@ async function classify(message, sender) {
     try { score = await evaluate(key, useVision); }
     catch (error) {
       if (!useVision || error.name !== 'OpenAIImageRejectedError') throw error;
+      visionFallback = true;
       key = await passageKey(item, s.filter.question, false);
       score = await evaluate(key, false);
     }
     if (version !== revision || !active.has(request)) return {stale: true};
-    if (source !== 'api') await log.start(redact({kind: source, state: 'success', startedAt, durationMs: Date.now() - startedAt, origin, passageHash: key, passage: item.text, imageCount: item.images.length, score, request: null, response: null, error: null}, s.apiKey)).catch(() => {});
+    if (source !== 'api') await log.start(redact({kind: source, stage, state: 'success', startedAt, durationMs: Date.now() - startedAt, origin, passageHash: key, passage: item.text, imageCount: item.images.length, score, visionFallback, request: null, response: null, error: null}, s.apiKey)).catch(() => {});
     if (version !== revision || !active.has(request)) return {stale: true};
-    return {score, source};
+    return {score, source, ...(stage === 'text' && hasVision && score < s.threshold ? {needsVision: true} : {})};
   } catch (error) {
     if (version !== revision) return {stale: true};
     if (error.name === 'ScanBusyError') return {retryAfterMs: 500};
@@ -310,7 +329,7 @@ async function classify(message, sender) {
 async function handle(m, sender) {
   if (m.type === 'CONFIG') return publicConfig(await read(), originOf(sender.url));
   if (m.type === 'CACHE_LOOKUP') return lookupScores(m, sender);
-  if (m.type === 'DETECT') return classify(m, sender);
+  if (m.type === 'DETECT' || m.type === 'DETECT_IMAGES') return classify(m, sender);
   if (!trusted(sender)) throw new Error('Not allowed.');
   if (m.type === 'GET_LOGS') return log.snapshot();
   if (m.type === 'CLEAR_LOGS') { await log.clear(); return {ok: true}; }

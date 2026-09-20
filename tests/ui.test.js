@@ -24,7 +24,7 @@ async function fixture(name = 'popup', overrides = {}) {
   await vm.runInNewContext(`(async () => {${source}\n})()`, {
     document, URL, setInterval: fn => { interval = fn; },
     chrome: {
-      runtime: {getManifest: () => ({version: '2.2.0'}), openOptionsPage() {}, sendMessage: async m => {
+      runtime: {getManifest: () => ({version: '2.3.0'}), openOptionsPage() {}, sendMessage: async m => {
         requests.push(structuredClone(m));
         if (hooks[m.type]) return hooks[m.type](m);
         if (m.type === 'GET_SETTINGS') return structuredClone(settings);
@@ -73,7 +73,7 @@ test('popup preserves failed drafts and shows the still-active saved rule', asyn
 
 test('popup exposes the installed version and an explicit image-analysis switch', async () => {
   const h = await fixture(), c = h.controls;
-  assert.equal(c.version.textContent, 'v2.2.0');
+  assert.equal(c.version.textContent, 'v2.3.0');
   assert.equal(c['vision-toggle'].attrs['aria-checked'], 'false');
   assert.match(c['vision-status'].textContent, /off/i);
 

@@ -37,8 +37,9 @@ async function refresh() {
     if (version !== refreshRevision) return;
     $('covered').textContent = state?.covered || 0;
     $('checked').textContent = state?.checked || 0;
-    $('status').textContent = !origin ? 'Unavailable on this page' : !s.configured ? 'Add a TypeSafe key in Settings' : !s.filterReady ? 'Save a filter to start' : !enabled ? 'Off on this site' : !state ? 'Refresh the page to start' : state.error ? 'Scan paused' : state.busy ? 'Checking posts…' : state.paused ? 'All text revealed' : state.limit ? 'New scan limit reached · cache active' : 'Filtering this site';
+    $('status').textContent = !origin ? 'Unavailable on this page' : !s.configured ? 'Add a TypeSafe key in Settings' : !s.filterReady ? 'Save a filter to start' : !enabled ? 'Off on this site' : !state ? 'Refresh the page to start' : state.error ? 'Scan paused' : state.textPending ? 'Checking text…' : state.imagePending ? 'Checking images…' : state.busy ? 'Checking posts…' : state.paused ? 'All text revealed' : state.limit ? 'New scan limit reached · cache active' : state.imageError ? 'Text filtering · images paused' : 'Filtering this site';
     if (state?.error) message('message', state.error, true);
+    else if (state?.imageError) message('message', `Text filtering continues. Image checks paused: ${state.imageError}`, true);
   } finally { refreshBusy = false; }
 }
 $('instruction').addEventListener('input', () => { draftDirty = true; updateCount(); $('apply').disabled = saving || !settings?.openaiConfigured || !$('instruction').value.trim(); });

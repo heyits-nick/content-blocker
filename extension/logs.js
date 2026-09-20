@@ -7,13 +7,13 @@ function message(text, error = false) { $('message').textContent = text; $('mess
 function showDetail() {
  const e = entries.find(x => x.id === selected);
  $('choose').hidden = !!e; $('detail').hidden = !e; if (!e) return;
- $('event-title').textContent = labels[e.kind] || e.kind;
+ $('event-title').textContent = `${labels[e.kind] || e.kind}${e.stage ? ` · ${e.stage === 'text' ? 'Text check' : 'Image follow-up'}` : ''}`;
  $('event-status').textContent = e.state.toUpperCase();
  const timing = e.visionModel
    ? `${e.totalDurationMs ?? '…'} ms total · Vision ${e.visionDurationMs ?? '…'} ms (${e.visionSource || 'api'}) · Jev ${e.jevDurationMs ?? '…'} ms · ${e.visionModel}`
    : `${e.durationMs ?? '…'} ms`;
  $('event-meta').textContent = `${new Date(e.startedAt).toLocaleString()} · ${e.origin || 'Extension'} · ${timing}${e.score != null ? ` · Score ${Math.round(e.score * 100)}/100` : ''}`;
- $('event-note').textContent = e.kind === 'cache' ? 'Reused a saved score. No API request was sent.' : e.kind === 'shared' ? 'Reused an evaluation already in progress. No additional API request was sent.' : e.response?.truncated ? 'Response preview truncated at 16 KB.' : 'Request and response bodies from the Jev API. Authorization is never recorded.';
+ $('event-note').textContent = e.visionFallback ? 'Image input was rejected. Kept the existing Jev text decision; no additional Jev request was sent.' : e.kind === 'cache' ? 'Reused a saved score. No API request was sent.' : e.kind === 'shared' ? 'Reused an evaluation already in progress. No additional API request was sent.' : e.response?.truncated ? 'Response preview truncated at 16 KB.' : 'Request and response bodies from the Jev API. Authorization is never recorded.';
  $('event-error').textContent = e.error || '';
  $('passage').textContent = e.passage;
  $('request').textContent = e.request ? pretty(e.request) : 'No request sent.';

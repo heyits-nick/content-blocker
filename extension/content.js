@@ -7,8 +7,8 @@
   const MAX = 10000;
   const CONCURRENCY = 4;
   let config = {enabled: false, configured: false, threshold: .85, limit: 120, filterId: null, visionEnabled: false};
-  let epoch = 0, configRequest = 0, lookupBusy = false, error = '', timer, observer, paused = false, checked = 0, evaluated = 0;
-  const inFlight = new Set();
+  let epoch = 0, configRequest = 0, lookupBusy = false, error = '', imageError = '', timer, observer, paused = false, checked = 0, evaluated = 0;
+  const inFlight = new Set(), imageInFlight = new Set(), textScores = new Map();
   const records = new Map(), scores = new Map(), probed = new Map(), pending = new Map();
   const lookupPending = new Map(), lookupQueue = new Set(), checkedTexts = new Map();
   const send = async m => { const r = await chrome.runtime.sendMessage(m); if (r?.error) throw new Error(r.error); return r; };
@@ -49,7 +49,8 @@
     return Math.max(0, r.top - innerHeight, -r.bottom) + Math.max(0, r.left - innerWidth, -r.right);
   };
   const nearby = node => distance(node) <= innerHeight * 2;
-  const status = () => ({enabled: config.enabled, configured: config.configured, busy: inFlight.size > 0, error, paused, checked,
+  const status = () => ({enabled: config.enabled, configured: config.configured, busy: inFlight.size + imageInFlight.size > 0,
+    textPending: inFlight.size, imagePending: imageInFlight.size, error, imageError, paused, checked,
     evaluated, covered: [...records.values()].filter(r => r.host && r.node.isConnected).length,
     limit: evaluated >= config.limit});
   const markChecked = key => {
@@ -102,9 +103,10 @@
   function apply(node, key, item, score) {
     if (!active() || !valid(node, key)) return;
     let record = records.get(node);
-    if (record?.key === key) return;
+    if (record?.key === key && record.score === score) return;
+    const revealed = record?.key === key && record.revealed;
     if (record) uncover(record);
-    record = {node, key, item, score, revealed: false, host: null, position: null};
+    record = {node, key, item, score, revealed: !!revealed, host: null, position: null};
     records.set(node, record);
     markChecked(key);
     cover(record);
@@ -156,6 +158,10 @@
       }
       keys.forEach((key, i) => {
         remember(probed, key, true);
+        const textScore = response.textScores?.[i];
+        if (Number.isFinite(textScore) && textScore >= 0 && textScore <= 1) {
+          remember(textScores, key, textScore); markChecked(key);
+        }
         if (Number.isFinite(values[i]) && values[i] >= 0 && values[i] <= 1) {
           remember(scores, key, values[i]); markChecked(key);
         }
@@ -170,18 +176,24 @@
   }
   function detect() {
     if (!active() || error || document.hidden) return;
-    const slots = Math.min(CONCURRENCY - inFlight.size, config.limit - evaluated - inFlight.size);
-    if (slots <= 0) return;
-    const choices = [...pending].filter(([key, candidate]) => !inFlight.has(key) && probed.has(key) && !lookupPending.has(key) && !scores.has(key) && nearby(candidate.node) && valid(candidate.node, key));
+    const choices = [...pending].filter(([key, candidate]) => !inFlight.has(key) && !imageInFlight.has(key) && probed.has(key) && !lookupPending.has(key) && !scores.has(key) && nearby(candidate.node) && valid(candidate.node, key));
     if (!choices.length) return;
     choices.sort((a, b) => distance(a[1].node) - distance(b[1].node));
-    for (const [key, candidate] of choices.slice(0, slots)) evaluate(key, candidate);
+    for (const stage of ['text', 'images']) {
+      if (stage === 'images' && imageError) continue;
+      const running = stage === 'images' ? imageInFlight : inFlight;
+      const slots = Math.min(CONCURRENCY - running.size, config.limit - evaluated - inFlight.size - imageInFlight.size);
+      if (slots <= 0) continue;
+      const ready = choices.filter(([key]) => stage === 'images' ? textScores.has(key) : !textScores.has(key));
+      for (const [key, candidate] of ready.slice(0, slots)) evaluate(key, candidate, stage);
+    }
   }
-  async function evaluate(key, candidate) {
-    inFlight.add(key);
+  async function evaluate(key, candidate, stage) {
+    const running = stage === 'images' ? imageInFlight : inFlight;
+    running.add(key);
     const version = epoch;
     try {
-      const response = await send({type: 'DETECT', item: candidate.item, filterId: config.filterId});
+      const response = await send({type: stage === 'images' ? 'DETECT_IMAGES' : 'DETECT', item: candidate.item, filterId: config.filterId});
       if (version !== epoch || !active()) return;
       if (response?.stale) { await configure(); return; }
       if (response?.retryAfterMs) {
@@ -189,12 +201,22 @@
         await new Promise(resolve => setTimeout(resolve, response.retryAfterMs));
         return;
       }
+      if (response?.needsText) { textScores.delete(key); return; }
       if (!Number.isFinite(response?.score) || response.score < 0 || response.score > 1) throw new Error('Invalid score from Jev.');
-      remember(scores, key, response.score);
+      if (stage === 'text') remember(textScores, key, response.score);
+      if (!response.needsVision) {
+        remember(scores, key, response.score);
+        apply(candidate.node, key, candidate.item, response.score);
+      }
       markChecked(key);
       if (response.source === 'api') evaluated++;
-    } catch (e) { if (version === epoch) error = e.message || 'Unable to reach Jev.'; }
-    finally { inFlight.delete(key); schedule(); }
+    } catch (e) {
+      if (version === epoch) {
+        if (stage === 'images') imageError = e.message || 'Unable to analyze images.';
+        else error = e.message || 'Unable to reach Jev.';
+      }
+    }
+    finally { running.delete(key); schedule(); }
   }
   function schedule() {
     if (timer || !active()) return;
@@ -202,7 +224,7 @@
     timer = setTimeout(() => { timer = null; discover(); }, 50);
   }
   function reset() {
-    epoch++; error = ''; checked = 0; evaluated = 0; paused = false;
+    epoch++; error = ''; imageError = ''; checked = 0; evaluated = 0; paused = false;
     clearTimeout(timer); timer = null;
     for (const record of records.values()) uncover(record);
     records.clear(); pending.clear(); lookupQueue.clear(); lookupPending.clear(); checkedTexts.clear(); probed.clear();
@@ -212,13 +234,14 @@
     try {
       const next = await send({type: 'CONFIG'});
       if (request !== configRequest) return;
-      if (next.filterId !== config.filterId || next.visionEnabled !== config.visionEnabled) {
+      if (next.filterId !== config.filterId || next.visionEnabled !== config.visionEnabled || next.threshold !== config.threshold) {
         // Scores/reveal decisions are meaningful only under the same rule and
         // the same text-only or media-aware classification pipeline.
         // The persistent worker cache keeps older rule scores separately.
-        reset(); scores.clear();
+        const wasPaused = paused && next.filterId === config.filterId;
+        reset(); scores.clear(); textScores.clear(); paused = wasPaused;
       }
-      epoch++; error = ''; config = next;
+      epoch++; error = ''; imageError = ''; config = next;
       lookupQueue.clear(); lookupPending.clear(); probed.clear();
       if (!config.enabled || !config.configured) { observer?.disconnect(); reset(); return; }
       for (const record of records.values()) { uncover(record); if (!paused) cover(record); }

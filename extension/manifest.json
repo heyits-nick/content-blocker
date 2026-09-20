@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Content Blocker",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Filter X and Reddit posts—including images—with your own rule, OpenAI, and Jev.",
   "minimum_chrome_version": "120",
   "permissions": [

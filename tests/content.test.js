@@ -62,7 +62,7 @@ class Element {
   addEventListener(type, callback) { this.events[type] = callback; }
 }
 
-async function fixture({nodes = [], cached = new Map(), limit = 120, classify, lookup,
+async function fixture({nodes = [], cached = new Map(), limit = 120, classify, classifyImages, lookup,
   hostname = 'example.com', visionEnabled = true} = {}) {
   const body = new Element('body'); body.root = true; body.append(...nodes);
   const config = {enabled: true, configured: true, threshold: .85, limit, filterId: 'rule-one', visionEnabled};
@@ -98,6 +98,8 @@ async function fixture({nodes = [], cached = new Map(), limit = 120, classify, l
           detectItems.push(item); detects.push(item.text);
           return classify ? classify(item.text, item) : {score: .95, source: 'api'};
         }
+        if (message.type === 'DETECT_IMAGES') return classifyImages
+          ? classifyImages(message.item) : {score: .95, source: 'api'};
         throw new Error('Unexpected message');
       }
     }}
@@ -122,6 +124,68 @@ async function fixture({nodes = [], cached = new Map(), limit = 120, classify, l
   return {body, config, detects, detectItems, lookups, requests, flush, mutate, message, events, timers, document, observerOptions};
 }
 const covered = node => node.children.some(child => child.dataset.slopShield === 'cover');
+const mediaPost = id => {
+  const post = new Element('article', '', {'data-testid': 'tweet'});
+  const photo = new Element('div', '', {'data-testid': 'tweetPhoto'});
+  photo.append(new Element('img', '', {src: `https://pbs.twimg.com/${id}.jpg`}));
+  post.append(new Element('div', `Post ${id}`, {'data-testid': 'tweetText'}), photo);
+  return post;
+};
+
+test('text blocks appear while four image jobs are pending, and image-only matches block later', async () => {
+  const posts = Array.from({length: 6}, (_, i) => mediaPost(i)), wait = deferred();
+  const h = await fixture({nodes: posts, hostname: 'x.com',
+    classify: text => text.endsWith('5') ? {score: .95, source: 'api'} : {score: .2, source: 'api', needsVision: true},
+    classifyImages: () => wait.promise});
+  assert.equal(h.detects.length, 6, 'Luna must not hold up remaining text');
+  assert.ok(covered(posts[5]));
+  assert.equal(covered(posts[0]), false);
+  const imageRequests = () => h.requests.filter(m => m.type === 'DETECT_IMAGES');
+  assert.equal(imageRequests().length, 4);
+  assert.ok(imageRequests().every(m => !m.item.text.endsWith('5')));
+  assert.equal((await h.message('STATUS')).checked, 6);
+  wait.resolve({score: .95, source: 'api'}); await h.flush();
+  assert.equal(imageRequests().length, 5);
+  assert.ok(posts.every(covered));
+  assert.equal((await h.message('STATUS')).evaluated, 11);
+});
+
+test('cached text allows images without repeating text and distant image work waits for scrolling', async () => {
+  const first = mediaPost('near'), far = mediaPost('far');
+  far.rect.top = 8000; far.rect.bottom = 8060;
+  const h = await fixture({nodes: [first, far], hostname: 'x.com',
+    lookup: texts => ({scores: texts.map(() => null), textScores: texts.map(() => .2)})});
+  assert.equal(h.detects.length, 0);
+  assert.equal(h.requests.filter(m => m.type === 'DETECT_IMAGES').length, 1);
+  assert.ok(covered(first)); assert.equal(covered(far), false);
+  far.rect.top = 1400; far.rect.bottom = 1460; h.events.scroll(); await h.flush();
+  assert.ok(covered(far));
+  assert.equal(h.requests.filter(m => m.type === 'DETECT_IMAGES').length, 2);
+});
+
+test('an image error keeps text filtering running and exposes a separate image warning', async () => {
+  const first = mediaPost('first');
+  const h = await fixture({nodes: [first], hostname: 'x.com',
+    classify: text => text.endsWith('first') ? {score: .2, source: 'api', needsVision: true} : {score: .95, source: 'api'},
+    classifyImages: () => ({error: 'OpenAI rate limit reached.'})});
+  const next = mediaPost('next'); h.body.append(next); h.mutate(); await h.flush();
+  const state = await h.message('STATUS');
+  assert.equal(state.error, '');
+  assert.match(state.imageError, /rate limit/);
+  assert.ok(covered(next));
+  assert.equal(covered(first), false);
+});
+
+test('an old image decision cannot cover a recycled post or survive a filter change', async () => {
+  const post = mediaPost('old'), wait = deferred();
+  const h = await fixture({nodes: [post], hostname: 'x.com',
+    classify: text => text.endsWith('old') ? {score: .2, source: 'api', needsVision: true} : {score: 0, source: 'api'},
+    classifyImages: () => wait.promise});
+  post.querySelector('[data-testid="tweetText"]').text = 'Post new';
+  h.config.filterId = 'rule-two'; await h.message('CONFIG_CHANGED'); h.mutate(); await h.flush();
+  wait.resolve({score: .99, source: 'api'}); await h.flush();
+  assert.equal(covered(post), false);
+});
 
 test('checks visible and nearby passages, defers distant content until scroll, and keeps tweet text whole', async () => {
   const distant = new Element('p', passage('distant')); distant.rect.top = 8000; distant.rect.bottom = 8060;
